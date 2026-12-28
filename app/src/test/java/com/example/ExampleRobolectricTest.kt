@@ -64,5 +64,14 @@ class ExampleRobolectricTest {
     assertEquals(parsed.accessToken, roundTrip.accessToken)
     assertEquals(parsed.refreshToken, roundTrip.refreshToken)
     assertEquals(listOf("user:inference", "user:profile"), roundTrip.scopes)
+
+    val rawTokenParsed = ClaudeOAuthCredentials.parseFlexible("sk-ant-oat01-raw-secret", ClaudeOAuthSource.SECRETS).getOrThrow()
+    assertEquals("sk-ant-oat01-raw-secret", rawTokenParsed.accessToken)
+    assertEquals(ClaudeOAuthSource.SECRETS, rawTokenParsed.source)
+
+    val b64 = android.util.Base64.encodeToString(exported.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+    val b64Parsed = ClaudeOAuthCredentials.parseFlexible(b64, ClaudeOAuthSource.SECRETS).getOrThrow()
+    assertEquals(parsed.accessToken, b64Parsed.accessToken)
+    assertEquals(parsed.refreshToken, b64Parsed.refreshToken)
   }
 }

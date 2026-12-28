@@ -15,11 +15,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_DIR" ] && [ -d "$SDK_DIR" ]; then
+            mkdir -p "$SDK_DIR/licenses"
+            printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK_DIR/licenses/android-sdk-license"
+            printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n504667f4c0de7af1a06de9f4b1727b84351f2910\n' > "$SDK_DIR/licenses/android-sdk-preview-license"
+            CMDLINE="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            if [ -x "$CMDLINE" ]; then
+              yes | "$CMDLINE" --licenses >/dev/null 2>&1 || true
+            fi
+          fi
 
       - name: Restore or generate debug keystore
         run: |
@@ -45,6 +58,7 @@ jobs:
         run: |
           cp .env.example .env
           python3 - <<'PY'
+          import base64
           import os
           from pathlib import Path
 
@@ -54,10 +68,12 @@ jobs:
           if os.environ.get("SECRET_NVIDIA_API_KEY"):
               overrides["NVIDIA_API_KEY"] = os.environ["SECRET_NVIDIA_API_KEY"].strip()
           if os.environ.get("SECRET_CLAUDE_OAUTH_JSON"):
-              # Flatten multiline JSON onto one properties-safe line
-              overrides["CLAUDE_OAUTH_JSON"] = " ".join(
-                  os.environ["SECRET_CLAUDE_OAUTH_JSON"].splitlines()
-              ).strip()
+              raw_claude = os.environ["SECRET_CLAUDE_OAUTH_JSON"].strip()
+              # Base64-encode JSON payloads so Secrets Gradle Plugin BuildConfig generation stays valid Java
+              if raw_claude.startswith("{") or "\n" in raw_claude or '"' in raw_claude:
+                  overrides["CLAUDE_OAUTH_JSON"] = base64.b64encode(raw_claude.encode("utf-8")).decode("ascii")
+              else:
+                  overrides["CLAUDE_OAUTH_JSON"] = raw_claude
 
           out = []
           seen = set()
@@ -76,25 +92,75 @@ jobs:
           env_path.write_text("\n".join(out) + "\n")
           PY
 
-      - name: Restore optional google-services.json
+      - name: Restore or fallback google-services.json
         env:
           GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON_RAW: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+          if [ -f app/google-services.json ]; then
+            echo "Using repository app/google-services.json"
+          elif [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_B64" | tr -d '\r\n' | base64 -d > app/google-services.json
+            echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret"
+          elif [ -n "$GOOGLE_SERVICES_JSON_RAW" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_RAW" > app/google-services.json
+            echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON secret"
+          else
+            echo "::warning::google-services.json is missing and no GOOGLE_SERVICES_JSON secret is set. Generating CI placeholder (add GOOGLE_SERVICES_JSON or GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets to enable Firebase AI in CI builds)."
+            cat <<'JSON' > app/google-services.json
+          {
+            "project_info": {
+              "project_number": "123456789012",
+              "project_id": "ringhub-ci-placeholder",
+              "storage_bucket": "ringhub-ci-placeholder.firebasestorage.app"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:123456789012:android:abcdef1234567890abcdef",
+                  "android_client_info": {
+                    "package_name": "com.dosa.ringhub"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "ci-placeholder-api-key"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          JSON
           fi
 
-      - name: Ensure gradlew is executable
-        run: chmod +x gradlew
+      - name: Prepare Gradle command
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+          fi
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
       - name: Run unit & Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+        run: $GRADLE_CMD :app:testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: $GRADLE_CMD :app:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

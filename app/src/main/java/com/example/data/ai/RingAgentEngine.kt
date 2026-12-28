@@ -435,7 +435,7 @@ class RingAgentEngine(
         }
 
         val finalContent: Content = content {
-            if (latestBitmap != null) image(latestBitmap!!)
+            latestBitmap?.let { image(it) }
             text(finalPromptText)
         }
 

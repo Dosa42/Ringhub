@@ -583,8 +583,31 @@ data class ClaudeOAuthCredentials(
             raw: String,
             fallbackSource: ClaudeOAuthSource = ClaudeOAuthSource.IMPORTED
         ): Result<ClaudeOAuthCredentials> = runCatching {
-            val trimmed = raw.trim()
+            var trimmed = raw.trim()
             require(trimmed.isNotEmpty()) { "Credentials JSON is empty" }
+
+            // Support Base64-encoded JSON payloads (used when passed via .env / CI secrets)
+            if (!trimmed.startsWith("{") && !trimmed.startsWith("sk-ant-")) {
+                val decoded = runCatching {
+                    String(android.util.Base64.decode(trimmed, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+                }.getOrNull()
+                if (!decoded.isNullOrBlank() && (decoded.startsWith("{") || decoded.startsWith("sk-ant-"))) {
+                    trimmed = decoded
+                }
+            }
+
+            // Support raw OAuth access token pasted directly (e.g. sk-ant-oat01-...)
+            if (trimmed.startsWith("sk-ant-oat")) {
+                return@runCatching ClaudeOAuthCredentials(
+                    accessToken = trimmed,
+                    refreshToken = "",
+                    expiresAtMs = 0L,
+                    scopes = listOf("user:inference"),
+                    subscriptionType = "oauth",
+                    source = fallbackSource
+                )
+            }
+
             val root = JSONObject(trimmed)
             val oauthObj = root.optJSONObject("claudeAiOauth") ?: root
             val accessToken = oauthObj.optString("accessToken", "").ifBlank {
