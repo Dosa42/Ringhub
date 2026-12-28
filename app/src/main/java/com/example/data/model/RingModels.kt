@@ -1,0 +1,427 @@
+package com.example.data.model
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class NodeId(val displayName: String, val shortLabel: String) {
+    S23("S23 Ultra", "S23"),
+    PC("omarchy", "PC"),
+    A8("Galaxy A8", "A8")
+}
+
+enum class RouteKind(val label: String, val shortCode: String) {
+    TAILSCALE("Tailscale", "TS"),
+    LAN("LAN", "LAN"),
+    USB("USB", "USB"),
+    NGROK("ngrok", "NGK"),
+    PIVOT("Pivot", "PVT"),
+    OFFLINE("Offline", "OFF")
+}
+
+enum class ServerKind(val label: String, val defaultPort: Int, val defaultPath: String) {
+    TUNNEL_HUB("Tunnel-Hub MCP", 8766, "/mcp"),
+    OMARCHY("Omarchy MCP", 8765, "/mcp"),
+    A8_MCP("Galaxy A8 MCP", 7682, "/mcp"),
+    WEB_PTY("Web PTY Terminal", 7681, "/"),
+    PC_BRIDGE("PC Bridge", 8799, "/"),
+    CUSTOM("Custom Endpoint", 8080, "/mcp")
+}
+
+data class TransportRoute(
+    val id: String,
+    val kind: RouteKind,
+    val host: String, // IP or full base URL for ngrok (e.g. https://xxx.ngrok-free.dev)
+    val enabled: Boolean = true,
+    val priority: Int = 0
+) {
+    val isHttpsBase: Boolean get() = host.startsWith("http://") || host.startsWith("https://")
+
+    fun buildUrl(port: Int, directPath: String, ngrokPath: String = directPath): String {
+        val base = host.trimEnd('/')
+        return if (isHttpsBase) {
+            val normalizedPath = if (ngrokPath.startsWith("/")) ngrokPath else "/$ngrokPath"
+            if (ngrokPath == "/" || ngrokPath.isEmpty()) base else "$base$normalizedPath"
+        } else {
+            val normalizedPath = if (directPath.startsWith("/")) directPath else "/$directPath"
+            "http://$base:$port$normalizedPath"
+        }
+    }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("kind", kind.name)
+        .put("host", host)
+        .put("enabled", enabled)
+        .put("priority", priority)
+
+    companion object {
+        fun fromJson(obj: JSONObject): TransportRoute = TransportRoute(
+            id = obj.optString("id", "r_${System.nanoTime()}"),
+            kind = runCatching { RouteKind.valueOf(obj.optString("kind", "LAN")) }.getOrDefault(RouteKind.LAN),
+            host = obj.optString("host", ""),
+            enabled = obj.optBoolean("enabled", true),
+            priority = obj.optInt("priority", 0)
+        )
+    }
+}
+
+data class CustomEndpoint(
+    val id: String,
+    val name: String,
+    val url: String,
+    val kind: ServerKind = ServerKind.CUSTOM
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("url", url)
+        .put("kind", kind.name)
+
+    companion object {
+        fun fromJson(obj: JSONObject): CustomEndpoint = CustomEndpoint(
+            id = obj.optString("id", "ep_${System.nanoTime()}"),
+            name = obj.optString("name", "Custom"),
+            url = obj.optString("url", ""),
+            kind = runCatching { ServerKind.valueOf(obj.optString("kind", "CUSTOM")) }.getOrDefault(ServerKind.CUSTOM)
+        )
+    }
+}
+
+data class RingConfig(
+    val s23TailscaleIp: String = "100.75.185.36",
+    val s23AdbPort: Int = 5555,
+    val pcTailscaleIp: String = "100.106.181.1",
+    val pcLanIp: String = "192.168.1.14",
+    val pcUsbIp: String = "192.168.77.1",
+    val pcNgrokUrl: String = "https://qualifier-sly-dingo.ngrok-free.dev",
+    val pcTunnelHubPort: Int = 8766,
+    val pcOmarchyPort: Int = 8765,
+    val pcWebPtyPort: Int = 7681,
+    val pcBridgePort: Int = 8799,
+    val pcRoutes: List<TransportRoute> = defaultPcRoutes(),
+    val a8TailscaleIp: String = "100.119.161.87",
+    val a8LanIp: String = "192.168.1.49",
+    val a8UsbIp: String = "192.168.77.2",
+    val a8NgrokUrl: String = "https://hexagon-caddie-scarf.ngrok-free.dev",
+    val a8McpPort: Int = 7682,
+    val a8Routes: List<TransportRoute> = defaultA8Routes(),
+    val pinnedPcRouteId: String? = null, // null = Auto Failover; "PIVOT" = force via A8
+    val pinnedA8RouteId: String? = null, // null = Auto Failover; "PIVOT" = force via PC
+    val enablePivotBackup: Boolean = true,
+    val defaultS23DownloadDir: String = "/sdcard/Download",
+    val defaultPcDownloadDir: String = "/home/dosa/Downloads",
+    val defaultA8DownloadDir: String = "/root",
+    val sshAliases: Map<String, String> = mapOf(
+        "omarchy" to "100.106.181.1:22",
+        "jackpotlte" to "100.119.161.87:22",
+        "s23" to "100.75.185.36:5555"
+    ),
+    val customEndpoints: List<CustomEndpoint> = emptyList(),
+    val amoledDarkMode: Boolean = true,
+    val useDarkTheme: Boolean = true,
+    val confirmRebootActions: Boolean = true
+) {
+    fun toJsonString(): String {
+        val obj = JSONObject()
+        obj.put("s23TailscaleIp", s23TailscaleIp)
+        obj.put("s23AdbPort", s23AdbPort)
+        obj.put("pcTailscaleIp", pcTailscaleIp)
+        obj.put("pcLanIp", pcLanIp)
+        obj.put("pcUsbIp", pcUsbIp)
+        obj.put("pcNgrokUrl", pcNgrokUrl)
+        obj.put("pcTunnelHubPort", pcTunnelHubPort)
+        obj.put("pcOmarchyPort", pcOmarchyPort)
+        obj.put("pcWebPtyPort", pcWebPtyPort)
+        obj.put("pcBridgePort", pcBridgePort)
+        obj.put("pcRoutes", JSONArray().apply { pcRoutes.forEach { put(it.toJson()) } })
+        obj.put("a8TailscaleIp", a8TailscaleIp)
+        obj.put("a8LanIp", a8LanIp)
+        obj.put("a8UsbIp", a8UsbIp)
+        obj.put("a8NgrokUrl", a8NgrokUrl)
+        obj.put("a8McpPort", a8McpPort)
+        obj.put("a8Routes", JSONArray().apply { a8Routes.forEach { put(it.toJson()) } })
+        if (pinnedPcRouteId != null) obj.put("pinnedPcRouteId", pinnedPcRouteId)
+        if (pinnedA8RouteId != null) obj.put("pinnedA8RouteId", pinnedA8RouteId)
+        obj.put("enablePivotBackup", enablePivotBackup)
+        obj.put("defaultS23DownloadDir", defaultS23DownloadDir)
+        obj.put("defaultPcDownloadDir", defaultPcDownloadDir)
+        obj.put("defaultA8DownloadDir", defaultA8DownloadDir)
+        obj.put("sshAliases", JSONObject().apply { sshAliases.forEach { (k, v) -> put(k, v) } })
+        obj.put("customEndpoints", JSONArray().apply { customEndpoints.forEach { put(it.toJson()) } })
+        obj.put("amoledDarkMode", amoledDarkMode)
+        obj.put("useDarkTheme", useDarkTheme)
+        obj.put("confirmRebootActions", confirmRebootActions)
+        return obj.toString(2)
+    }
+
+    companion object {
+        fun defaultPcRoutes(): List<TransportRoute> = listOf(
+            TransportRoute("pc_ts", RouteKind.TAILSCALE, "100.106.181.1", true, 0),
+            TransportRoute("pc_lan", RouteKind.LAN, "192.168.1.14", true, 1),
+            TransportRoute("pc_usb", RouteKind.USB, "192.168.77.1", true, 2),
+            TransportRoute("pc_ngrok", RouteKind.NGROK, "https://qualifier-sly-dingo.ngrok-free.dev", true, 3)
+        )
+
+        fun defaultA8Routes(): List<TransportRoute> = listOf(
+            TransportRoute("a8_ts", RouteKind.TAILSCALE, "100.119.161.87", true, 0),
+            TransportRoute("a8_lan", RouteKind.LAN, "192.168.1.49", true, 1),
+            TransportRoute("a8_usb", RouteKind.USB, "192.168.77.2", true, 2),
+            TransportRoute("a8_ngrok", RouteKind.NGROK, "https://hexagon-caddie-scarf.ngrok-free.dev", true, 3)
+        )
+
+        fun fromJsonString(raw: String): RingConfig {
+            val obj = JSONObject(raw)
+            val pcRoutesArr = obj.optJSONArray("pcRoutes")
+            val pcRoutes = if (pcRoutesArr != null && pcRoutesArr.length() > 0) {
+                (0 until pcRoutesArr.length()).mapNotNull {
+                    runCatching { TransportRoute.fromJson(pcRoutesArr.getJSONObject(it)) }.getOrNull()
+                }.sortedBy { it.priority }
+            } else defaultPcRoutes()
+
+            val a8RoutesArr = obj.optJSONArray("a8Routes")
+            val a8Routes = if (a8RoutesArr != null && a8RoutesArr.length() > 0) {
+                (0 until a8RoutesArr.length()).mapNotNull {
+                    runCatching { TransportRoute.fromJson(a8RoutesArr.getJSONObject(it)) }.getOrNull()
+                }.sortedBy { it.priority }
+            } else defaultA8Routes()
+
+            val aliasesObj = obj.optJSONObject("sshAliases")
+            val aliases = mutableMapOf<String, String>()
+            if (aliasesObj != null) {
+                aliasesObj.keys().forEach { k -> aliases[k] = aliasesObj.optString(k) }
+            } else {
+                aliases["omarchy"] = "100.106.181.1:22"
+                aliases["jackpotlte"] = "100.119.161.87:22"
+                aliases["s23"] = "100.75.185.36:5555"
+            }
+
+            val customArr = obj.optJSONArray("customEndpoints")
+            val customEps = if (customArr != null) {
+                (0 until customArr.length()).mapNotNull {
+                    runCatching { CustomEndpoint.fromJson(customArr.getJSONObject(it)) }.getOrNull()
+                }
+            } else emptyList()
+
+            return RingConfig(
+                s23TailscaleIp = obj.optString("s23TailscaleIp", "100.75.185.36"),
+                s23AdbPort = obj.optInt("s23AdbPort", 5555),
+                pcTailscaleIp = obj.optString("pcTailscaleIp", "100.106.181.1"),
+                pcLanIp = obj.optString("pcLanIp", "192.168.1.14"),
+                pcUsbIp = obj.optString("pcUsbIp", "192.168.77.1"),
+                pcNgrokUrl = obj.optString("pcNgrokUrl", "https://qualifier-sly-dingo.ngrok-free.dev"),
+                pcTunnelHubPort = obj.optInt("pcTunnelHubPort", 8766),
+                pcOmarchyPort = obj.optInt("pcOmarchyPort", 8765),
+                pcWebPtyPort = obj.optInt("pcWebPtyPort", 7681),
+                pcBridgePort = obj.optInt("pcBridgePort", 8799),
+                pcRoutes = pcRoutes,
+                a8TailscaleIp = obj.optString("a8TailscaleIp", "100.119.161.87"),
+                a8LanIp = obj.optString("a8LanIp", "192.168.1.49"),
+                a8UsbIp = obj.optString("a8UsbIp", "192.168.77.2"),
+                a8NgrokUrl = obj.optString("a8NgrokUrl", "https://hexagon-caddie-scarf.ngrok-free.dev"),
+                a8McpPort = obj.optInt("a8McpPort", 7682),
+                a8Routes = a8Routes,
+                pinnedPcRouteId = obj.optString("pinnedPcRouteId", "").ifBlank { null },
+                pinnedA8RouteId = obj.optString("pinnedA8RouteId", "").ifBlank { null },
+                enablePivotBackup = obj.optBoolean("enablePivotBackup", true),
+                defaultS23DownloadDir = obj.optString("defaultS23DownloadDir", "/sdcard/Download"),
+                defaultPcDownloadDir = obj.optString("defaultPcDownloadDir", "/home/dosa/Downloads"),
+                defaultA8DownloadDir = obj.optString("defaultA8DownloadDir", "/root"),
+                sshAliases = aliases,
+                customEndpoints = customEps,
+                amoledDarkMode = obj.optBoolean("amoledDarkMode", true),
+                useDarkTheme = obj.optBoolean("useDarkTheme", true),
+                confirmRebootActions = obj.optBoolean("confirmRebootActions", true)
+            )
+        }
+    }
+}
+
+data class ProbeResult(
+    val routeId: String,
+    val kind: RouteKind,
+    val host: String,
+    val reachable: Boolean,
+    val latencyMs: Long = -1L,
+    val detail: String = "",
+    val checkedAtMs: Long = System.currentTimeMillis()
+)
+
+data class ResolvedRoute(
+    val node: NodeId,
+    val activeKind: RouteKind,
+    val activeRouteId: String?,
+    val baseHostOrUrl: String?,
+    val latencyMs: Long,
+    val isPinned: Boolean,
+    val isPivot: Boolean,
+    val allProbes: List<ProbeResult> = emptyList()
+) {
+    val isOnline: Boolean get() = activeKind != RouteKind.OFFLINE
+}
+
+data class ServiceStatusItem(
+    val name: String,
+    val state: String,
+    val detail: String = ""
+) {
+    val isActive: Boolean
+        get() = state.equals("active", ignoreCase = true) ||
+            state.equals("running", ignoreCase = true) ||
+            state.equals("online", ignoreCase = true) ||
+            state.equals("up", ignoreCase = true) ||
+            state.equals("ok", ignoreCase = true)
+}
+
+data class NgrokTunnelInfo(
+    val name: String,
+    val publicUrl: String,
+    val addr: String,
+    val proto: String
+)
+
+data class PcHealthSnapshot(
+    val reachable: Boolean = false,
+    val services: List<ServiceStatusItem> = emptyList(),
+    val ngrokPublicUrl: String = "",
+    val ngrokTunnels: List<NgrokTunnelInfo> = emptyList(),
+    val omarchyMcpStatus: String = "unknown",
+    val omarchyMcpToolsCount: Int = 0,
+    val tunnelHubToolsCount: Int = 0,
+    val adbDevicesRaw: String = "",
+    val adbS23Connected: Boolean = false,
+    val webPtyHealthy: Boolean = false,
+    val pcBridgeHealthy: Boolean = false,
+    val tailscaleIp: String = "",
+    val tailscaleStatus: String = "",
+    val cpuMemDiskSummary: String = "",
+    val sshHosts: List<String> = emptyList(),
+    val rawSnapshotJson: String = "",
+    val lastUpdatedMs: Long = 0L,
+    val error: String? = null
+)
+
+data class A8HealthSnapshot(
+    val reachable: Boolean = false,
+    val viaPivot: Boolean = false,
+    val tailscaleIp: String = "",
+    val wlanIp: String = "",
+    val usbIp: String = "",
+    val dynamicNgrokUrl: String = "",
+    val pcAddr: String = "",
+    val adbDevices: String = "",
+    val adbS23Connected: Boolean = false,
+    val daemons: List<ServiceStatusItem> = emptyList(),
+    val batterySummary: String = "",
+    val tempSummary: String = "",
+    val uptimeSummary: String = "",
+    val diskSummary: String = "",
+    val rawRingJson: String = "",
+    val lastUpdatedMs: Long = 0L,
+    val error: String? = null
+)
+
+data class S23LocalInfo(
+    val model: String = "",
+    val androidVersion: String = "",
+    val activeTransports: List<String> = emptyList(),
+    val interfaces: List<Pair<String, String>> = emptyList(),
+    val detectedTailscaleIp: String = "",
+    val detectedLanIp: String = "",
+    val hasAllFilesAccess: Boolean = false,
+    val safTreeUri: String? = null
+)
+
+data class FileEntry(
+    val node: NodeId,
+    val name: String,
+    val fullPath: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long = 0L,
+    val permissions: String = "",
+    val modified: String = "",
+    val isSaf: Boolean = false,
+    val safUriString: String? = null
+)
+
+enum class TransferStatus {
+    RUNNING, COMPLETED, FAILED, CANCELLED
+}
+
+data class TransferTask(
+    val id: String,
+    val fileName: String,
+    val sourceNode: NodeId,
+    val sourcePath: String,
+    val targetNode: NodeId,
+    val targetPath: String,
+    val totalBytes: Long,
+    val transferredBytes: Long = 0L,
+    val speedMBps: Double = 0.0,
+    val routeUsed: String = "",
+    val status: TransferStatus = TransferStatus.RUNNING,
+    val message: String = "",
+    val startedAtMs: Long = System.currentTimeMillis()
+) {
+    val progress: Float
+        get() = if (totalBytes > 0) (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+@Entity(tableName = "macros")
+data class MacroEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val title: String,
+    val target: String, // "PC", "A8", "PC_VIA_A8", "A8_VIA_PC", "TRIANGLE"
+    val command: String,
+    val category: String = "CUSTOM", // "PC", "A8", "SYNC", "CUSTOM"
+    val accentHex: String = "#10B981",
+    val isPreset: Boolean = false,
+    val confirmBeforeRun: Boolean = false,
+    val specialAction: String = "" // e.g. "SCREENSHOT", "CLIPBOARD_READ", "NOTIFY", "TRIANGLE", etc.
+)
+
+@Entity(tableName = "shell_history")
+data class ShellHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val target: String,
+    val command: String,
+    val outputPreview: String,
+    val exitCode: Int = 0,
+    val routeUsed: String = "",
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class McpToolSchema(
+    val name: String,
+    val description: String,
+    val inputSchemaJson: String,
+    val properties: List<McpToolParam> = emptyList()
+)
+
+data class McpToolParam(
+    val name: String,
+    val type: String,
+    val description: String,
+    val required: Boolean,
+    val enumValues: List<String> = emptyList(),
+    val defaultValue: String = ""
+)
+
+data class McpCallResult(
+    val success: Boolean,
+    val textContent: String,
+    val rawJson: String,
+    val base64Image: String? = null,
+    val routeUsed: String = "",
+    val elapsedMs: Long = 0L,
+    val error: String? = null
+)
+
+data class ShellOutput(
+    val success: Boolean,
+    val output: String,
+    val routeUsed: String,
+    val elapsedMs: Long,
+    val base64Image: String? = null
+)

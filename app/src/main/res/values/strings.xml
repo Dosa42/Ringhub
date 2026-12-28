@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">RingHub</string>
+    <string name="share_receiver_label">Send to RingHub</string>
+    <string name="nav_ring">Ring</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_macros">Macros</string>
+    <string name="nav_console">Console</string>
+    <string name="nav_routes">Routes</string>
+</resources>

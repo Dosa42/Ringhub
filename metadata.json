@@ -1,0 +1,6 @@
+{
+  "name": "RingHub",
+  "description": "Personal three-node connectivity ring control center uniting S23 Ultra, omarchy PC, and Galaxy A8 over Tailscale, LAN, USB, ngrok, and indirect pivots.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

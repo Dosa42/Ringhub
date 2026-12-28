@@ -1,0 +1,516 @@
+package com.example.ui.routes
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.data.model.NodeId
+import com.example.data.model.RingConfig
+import com.example.data.model.ServerKind
+import com.example.data.model.TransportRoute
+import com.example.ui.components.RingPanel
+import com.example.ui.components.routeColor
+import com.example.ui.theme.AmberPivot
+import com.example.ui.theme.CrimsonOffline
+import com.example.ui.theme.CyanLink
+import com.example.ui.theme.EmeraldOnline
+import com.example.ui.theme.MonoFont
+
+@Composable
+fun RoutesSettingsScreen(
+    config: RingConfig,
+    onUpdateConfig: ((RingConfig) -> RingConfig) -> Unit,
+    onMoveRoutePriority: (NodeId, String, Int) -> Unit,
+    onUpdateRouteEntry: (NodeId, TransportRoute) -> Unit,
+    onAddCustomEndpoint: (String, String, ServerKind) -> Unit,
+    onRemoveCustomEndpoint: (String) -> Unit,
+    onExportJson: () -> String,
+    onImportJson: (String) -> Unit,
+    onResetDefaults: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val clipboard = LocalClipboardManager.current
+    var showExportDialog by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var showAddEndpointDialog by remember { mutableStateOf(false) }
+    var exportedJsonText by remember { mutableStateOf("") }
+
+    var s23Ip by remember(config.s23TailscaleIp) { mutableStateOf(config.s23TailscaleIp) }
+    var s23AdbPort by remember(config.s23AdbPort) { mutableStateOf(config.s23AdbPort.toString()) }
+    var pcHubPort by remember(config.pcTunnelHubPort) { mutableStateOf(config.pcTunnelHubPort.toString()) }
+    var pcOmarchyPort by remember(config.pcOmarchyPort) { mutableStateOf(config.pcOmarchyPort.toString()) }
+    var pcPtyPort by remember(config.pcWebPtyPort) { mutableStateOf(config.pcWebPtyPort.toString()) }
+    var a8McpPort by remember(config.a8McpPort) { mutableStateOf(config.a8McpPort.toString()) }
+    var dlS23 by remember(config.defaultS23DownloadDir) { mutableStateOf(config.defaultS23DownloadDir) }
+    var dlPc by remember(config.defaultPcDownloadDir) { mutableStateOf(config.defaultPcDownloadDir) }
+    var dlA8 by remember(config.defaultA8DownloadDir) { mutableStateOf(config.defaultA8DownloadDir) }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Routes & Settings", style = MaterialTheme.typography.headlineMedium)
+                    Text("Failover priority, ports, theme & backup", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(onClick = onResetDefaults) {
+                    Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset defaults", tint = AmberPivot)
+                }
+            }
+        }
+
+        // Appearance & Failover Toggles
+        item {
+            RingPanel {
+                Text("RING & APPEARANCE", style = MaterialTheme.typography.labelSmall, color = EmeraldOnline)
+                SettingSwitchRow(
+                    title = "Enable Indirect Pivot Failover",
+                    subtitle = "Use A8.pc or PC.tunnel_a8 if direct routes drop",
+                    checked = config.enablePivotBackup,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(enablePivotBackup = v) } }
+                )
+                SettingSwitchRow(
+                    title = "AMOLED True-Black Theme",
+                    subtitle = "Pure #000000 canvas for S23 Ultra OLED",
+                    checked = config.amoledDarkMode,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(amoledDarkMode = v) } }
+                )
+                SettingSwitchRow(
+                    title = "Dark Mode",
+                    subtitle = "Disable for light surface contrast",
+                    checked = config.useDarkTheme,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(useDarkTheme = v) } }
+                )
+                SettingSwitchRow(
+                    title = "Confirm Reboot Macros",
+                    subtitle = "Prompt once before rebooting edge nodes",
+                    checked = config.confirmRebootActions,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(confirmRebootActions = v) } }
+                )
+            }
+        }
+
+        // PC Failover Route Priority List
+        item {
+            RingPanel(borderColor = EmeraldOnline.copy(alpha = 0.4f)) {
+                Text("PC (omarchy) ROUTE PRIORITY", style = MaterialTheme.typography.labelSmall, color = EmeraldOnline)
+                config.pcRoutes.forEachIndexed { idx, route ->
+                    EditableRouteRow(
+                        route = route,
+                        canMoveUp = idx > 0,
+                        canMoveDown = idx < config.pcRoutes.lastIndex,
+                        onMoveUp = { onMoveRoutePriority(NodeId.PC, route.id, -1) },
+                        onMoveDown = { onMoveRoutePriority(NodeId.PC, route.id, 1) },
+                        onUpdate = { onUpdateRouteEntry(NodeId.PC, it) }
+                    )
+                }
+            }
+        }
+
+        // A8 Failover Route Priority List
+        item {
+            RingPanel(borderColor = AmberPivot.copy(alpha = 0.4f)) {
+                Text("GALAXY A8 ROUTE PRIORITY", style = MaterialTheme.typography.labelSmall, color = AmberPivot)
+                config.a8Routes.forEachIndexed { idx, route ->
+                    EditableRouteRow(
+                        route = route,
+                        canMoveUp = idx > 0,
+                        canMoveDown = idx < config.a8Routes.lastIndex,
+                        onMoveUp = { onMoveRoutePriority(NodeId.A8, route.id, -1) },
+                        onMoveDown = { onMoveRoutePriority(NodeId.A8, route.id, 1) },
+                        onUpdate = { onUpdateRouteEntry(NodeId.A8, it) }
+                    )
+                }
+            }
+        }
+
+        // Ports & S23 Defaults
+        item {
+            RingPanel {
+                Text("PORTS & S23 ADB TARGET", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = s23Ip,
+                        onValueChange = { s23Ip = it },
+                        label = { Text("S23 Tailscale IP") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier.weight(1.4f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = s23AdbPort,
+                        onValueChange = { s23AdbPort = it },
+                        label = { Text("ADB Port") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier.weight(0.8f),
+                        singleLine = true
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pcHubPort,
+                        onValueChange = { pcHubPort = it },
+                        label = { Text("Hub Port") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = pcOmarchyPort,
+                        onValueChange = { pcOmarchyPort = it },
+                        label = { Text("Omarchy") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = pcPtyPort,
+                        onValueChange = { pcPtyPort = it },
+                        label = { Text("Web PTY") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                }
+                OutlinedTextField(
+                    value = a8McpPort,
+                    onValueChange = { a8McpPort = it },
+                    label = { Text("A8 MCP Port") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = dlS23,
+                    onValueChange = { dlS23 = it },
+                    label = { Text("Default S23 Download Folder") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = dlPc,
+                    onValueChange = { dlPc = it },
+                    label = { Text("Default PC Download Folder") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = dlA8,
+                    onValueChange = { dlA8 = it },
+                    label = { Text("Default A8 Download Folder") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                Button(
+                    onClick = {
+                        onUpdateConfig {
+                            it.copy(
+                                s23TailscaleIp = s23Ip.trim(),
+                                s23AdbPort = s23AdbPort.toIntOrNull() ?: 5555,
+                                pcTunnelHubPort = pcHubPort.toIntOrNull() ?: 8766,
+                                pcOmarchyPort = pcOmarchyPort.toIntOrNull() ?: 8765,
+                                pcWebPtyPort = pcPtyPort.toIntOrNull() ?: 7681,
+                                a8McpPort = a8McpPort.toIntOrNull() ?: 7682,
+                                defaultS23DownloadDir = dlS23.trim(),
+                                defaultPcDownloadDir = dlPc.trim(),
+                                defaultA8DownloadDir = dlA8.trim()
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("save_ports_button")
+                ) {
+                    Text("Save Ports & Folders")
+                }
+            }
+        }
+
+        // Custom Endpoints
+        item {
+            RingPanel {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("CUSTOM ENDPOINTS (${config.customEndpoints.size})", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                    IconButton(onClick = { showAddEndpointDialog = true }) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Add endpoint", tint = EmeraldOnline)
+                    }
+                }
+                if (config.customEndpoints.isEmpty()) {
+                    Text(
+                        "Add extra HTTP, MCP, or Web PTY nodes to keep them inside your backup JSON profile.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    config.customEndpoints.forEach { ep ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(ep.name, style = MaterialTheme.typography.titleSmall)
+                                Text(ep.url, style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont), color = CyanLink)
+                            }
+                            IconButton(onClick = { onRemoveCustomEndpoint(ep.id) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Remove", tint = CrimsonOffline, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Export / Import JSON Config
+        item {
+            RingPanel {
+                Text("CONFIG BACKUP (JSON)", style = MaterialTheme.typography.labelSmall, color = EmeraldOnline)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            exportedJsonText = onExportJson()
+                            clipboard.setText(AnnotatedString(exportedJsonText))
+                            showExportDialog = true
+                        },
+                        modifier = Modifier.weight(1f).testTag("export_config_button")
+                    ) {
+                        Icon(Icons.Rounded.Upload, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export JSON")
+                    }
+                    Button(
+                        onClick = { showImportDialog = true },
+                        modifier = Modifier.weight(1f).testTag("import_config_button")
+                    ) {
+                        Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import JSON")
+                    }
+                }
+            }
+        }
+    }
+
+    if (showExportDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportDialog = false },
+            title = { Text("Exported RingConfig (copied)") },
+            text = {
+                OutlinedTextField(
+                    value = exportedJsonText,
+                    onValueChange = {},
+                    readOnly = true,
+                    textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                    maxLines = 14,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = { TextButton(onClick = { showExportDialog = false }) { Text("Done") } }
+        )
+    }
+
+    if (showImportDialog) {
+        var jsonDraft by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showImportDialog = false },
+            title = { Text("Import RingConfig JSON") },
+            text = {
+                OutlinedTextField(
+                    value = jsonDraft,
+                    onValueChange = { jsonDraft = it },
+                    placeholder = { Text("{ ... }") },
+                    textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                    minLines = 6,
+                    maxLines = 12,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (jsonDraft.isNotBlank()) {
+                        onImportJson(jsonDraft)
+                        showImportDialog = false
+                    }
+                }) { Text("Import") }
+            },
+            dismissButton = { TextButton(onClick = { showImportDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddEndpointDialog) {
+        var name by remember { mutableStateOf("") }
+        var url by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddEndpointDialog = false },
+            title = { Text("Add Custom Endpoint") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("URL") },
+                        placeholder = { Text("http://100.x.x.x:8080/mcp") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (name.isNotBlank() && url.isNotBlank()) {
+                        onAddCustomEndpoint(name, url, ServerKind.CUSTOM)
+                        showAddEndpointDialog = false
+                    }
+                }) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showAddEndpointDialog = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun EditableRouteRow(
+    route: TransportRoute,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onUpdate: (TransportRoute) -> Unit
+) {
+    var hostDraft by remember(route.host) { mutableStateOf(route.host) }
+    val accent = routeColor(route.kind)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, accent.copy(alpha = if (route.enabled) 0.45f else 0.18f))
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "${route.priority + 1}. ${route.kind.label}",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = accent
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onMoveUp, enabled = canMoveUp) {
+                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(onClick = onMoveDown, enabled = canMoveDown) {
+                        Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(16.dp))
+                    }
+                    Switch(
+                        checked = route.enabled,
+                        onCheckedChange = { onUpdate(route.copy(enabled = it)) }
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = hostDraft,
+                    onValueChange = { hostDraft = it },
+                    textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                if (hostDraft != route.host) {
+                    TextButton(onClick = { onUpdate(route.copy(host = hostDraft.trim())) }) {
+                        Text("Apply", color = EmeraldOnline)
+                    }
+                }
+            }
+        }
+    }
+}

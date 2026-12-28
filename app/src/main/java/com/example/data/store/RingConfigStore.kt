@@ -1,0 +1,64 @@
+package com.example.data.store
+
+import android.content.Context
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.RingConfig
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.ringDataStore by preferencesDataStore(name = "ringhub_config")
+
+class RingConfigStore(private val context: Context) {
+    private val keyConfigJson = stringPreferencesKey("ring_config_json")
+    private val keySafTreeUri = stringPreferencesKey("saf_tree_uri")
+
+    val configFlow: Flow<RingConfig> = context.ringDataStore.data.map { prefs ->
+        val raw = prefs[keyConfigJson]
+        if (raw.isNullOrBlank()) {
+            RingConfig()
+        } else {
+            runCatching { RingConfig.fromJsonString(raw) }.getOrDefault(RingConfig())
+        }
+    }
+
+    val safTreeUriFlow: Flow<String?> = context.ringDataStore.data.map { prefs ->
+        prefs[keySafTreeUri]
+    }
+
+    suspend fun saveConfig(config: RingConfig) {
+        context.ringDataStore.edit { prefs ->
+            prefs[keyConfigJson] = config.toJsonString()
+        }
+    }
+
+    suspend fun updateConfig(transform: (RingConfig) -> RingConfig) {
+        context.ringDataStore.edit { prefs ->
+            val current = prefs[keyConfigJson]?.let {
+                runCatching { RingConfig.fromJsonString(it) }.getOrNull()
+            } ?: RingConfig()
+            prefs[keyConfigJson] = transform(current).toJsonString()
+        }
+    }
+
+    suspend fun saveSafTreeUri(uriString: String?) {
+        context.ringDataStore.edit { prefs ->
+            if (uriString.isNullOrBlank()) {
+                prefs.remove(keySafTreeUri)
+            } else {
+                prefs[keySafTreeUri] = uriString
+            }
+        }
+    }
+
+    suspend fun importJson(rawJson: String): Result<RingConfig> = runCatching {
+        val parsed = RingConfig.fromJsonString(rawJson)
+        saveConfig(parsed)
+        parsed
+    }
+
+    suspend fun resetDefaults() {
+        saveConfig(RingConfig())
+    }
+}
