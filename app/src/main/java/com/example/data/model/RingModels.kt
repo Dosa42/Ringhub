@@ -123,7 +123,8 @@ data class RingConfig(
     val useDarkTheme: Boolean = true,
     val confirmRebootActions: Boolean = true,
     val preferredAgentBackend: AgentBackend = AgentBackend.GEMINI,
-    val claudeWorkDir: String = "/home/dosa"
+    val claudeWorkDir: String = "/home/dosa",
+    val nvidiaModelId: String = DEFAULT_NVIDIA_MODEL
 ) {
     fun toJsonString(): String {
         val obj = JSONObject()
@@ -157,6 +158,7 @@ data class RingConfig(
         obj.put("confirmRebootActions", confirmRebootActions)
         obj.put("preferredAgentBackend", preferredAgentBackend.name)
         obj.put("claudeWorkDir", claudeWorkDir)
+        obj.put("nvidiaModelId", nvidiaModelId)
         return obj.toString(2)
     }
 
@@ -240,7 +242,8 @@ data class RingConfig(
                 preferredAgentBackend = runCatching {
                     AgentBackend.valueOf(obj.optString("preferredAgentBackend", AgentBackend.GEMINI.name))
                 }.getOrDefault(AgentBackend.GEMINI),
-                claudeWorkDir = obj.optString("claudeWorkDir", "/home/dosa")
+                claudeWorkDir = obj.optString("claudeWorkDir", "/home/dosa"),
+                nvidiaModelId = obj.optString("nvidiaModelId", DEFAULT_NVIDIA_MODEL).ifBlank { DEFAULT_NVIDIA_MODEL }
             )
         }
     }
@@ -441,8 +444,20 @@ data class ShellOutput(
     val base64Image: String? = null
 )
 
+const val DEFAULT_NVIDIA_MODEL = "nvidia/llama-3.3-nemotron-super-49b-v1.5"
+
+val DEFAULT_NVIDIA_MODELS = listOf(
+    "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+    "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+    "meta/llama-3.3-70b-instruct",
+    "deepseek-ai/deepseek-r1",
+    "qwen/qwen2.5-coder-32b-instruct",
+    "mistralai/mistral-large-2-instruct"
+)
+
 enum class AgentBackend(val label: String, val subtitle: String) {
     GEMINI("Gemini", "gemini-4-hydrogen • Firebase AI Logic"),
+    NVIDIA("NVIDIA", "NIM Cloud • Secret Store Key"),
     CLAUDE_CODE("Claude Code", "omarchy CLI • Claude Sign-In"),
     CLAUDE_API("Claude API", "Direct Anthropic API")
 }

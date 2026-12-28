@@ -13,6 +13,8 @@ import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.ClaudeAuthState
 import com.example.data.model.CustomEndpoint
+import com.example.data.model.DEFAULT_NVIDIA_MODEL
+import com.example.data.model.DEFAULT_NVIDIA_MODELS
 import com.example.data.model.FileEntry
 import com.example.data.model.MacroEntity
 import com.example.data.model.McpCallResult
@@ -74,6 +76,11 @@ data class AgentUiState(
     val isRunning: Boolean = false,
     val selectedBackend: AgentBackend = AgentBackend.GEMINI,
     val claudeAuth: ClaudeAuthState = ClaudeAuthState(),
+    val nvidiaKeyConfigured: Boolean = false,
+    val nvidiaModels: List<String> = DEFAULT_NVIDIA_MODELS,
+    val selectedNvidiaModel: String = DEFAULT_NVIDIA_MODEL,
+    val loadingNvidiaModels: Boolean = false,
+    val nvidiaModelsError: String? = null,
     val askSheetVisible: Boolean = false,
     val askSheetSeed: String = ""
 )
@@ -157,12 +164,20 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     private var activeAgentJob: Job? = null
 
     init {
+        _agent.update { it.copy(nvidiaKeyConfigured = container.agentEngine.isNvidiaKeyConfigured()) }
         viewModelScope.launch(Dispatchers.IO) {
             container.macroRepository.ensureDefaultPresets()
         }
         viewModelScope.launch {
             config.collectLatest { cfg ->
-                _agent.update { it.copy(selectedBackend = cfg.preferredAgentBackend) }
+                _agent.update {
+                    val mergedModels = if (cfg.nvidiaModelId in it.nvidiaModels) it.nvidiaModels else listOf(cfg.nvidiaModelId) + it.nvidiaModels
+                    it.copy(
+                        selectedBackend = cfg.preferredAgentBackend,
+                        selectedNvidiaModel = cfg.nvidiaModelId,
+                        nvidiaModels = mergedModels
+                    )
+                }
             }
         }
         // Event-driven refresh on ConnectivityManager.NetworkCallback transitions ONLY
@@ -731,6 +746,9 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         if (!_agent.value.claudeAuth.checked && _agent.value.selectedBackend == AgentBackend.CLAUDE_CODE) {
             refreshClaudeAuth()
         }
+        if (_agent.value.selectedBackend == AgentBackend.NVIDIA && _agent.value.nvidiaKeyConfigured && _agent.value.nvidiaModels.size <= DEFAULT_NVIDIA_MODELS.size) {
+            refreshNvidiaModels()
+        }
     }
 
     fun dismissAskRingSheet() {
@@ -744,6 +762,48 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         }
         if (backend == AgentBackend.CLAUDE_CODE && !_agent.value.claudeAuth.checked) {
             refreshClaudeAuth()
+        }
+        if (backend == AgentBackend.NVIDIA && _agent.value.nvidiaKeyConfigured && _agent.value.nvidiaModels.size <= DEFAULT_NVIDIA_MODELS.size) {
+            refreshNvidiaModels()
+        }
+    }
+
+    fun selectNvidiaModel(modelId: String) {
+        val clean = modelId.trim().ifBlank { DEFAULT_NVIDIA_MODEL }
+        _agent.update {
+            val list = if (clean in it.nvidiaModels) it.nvidiaModels else listOf(clean) + it.nvidiaModels
+            it.copy(selectedNvidiaModel = clean, nvidiaModels = list)
+        }
+        viewModelScope.launch {
+            container.configStore.updateConfig { it.copy(nvidiaModelId = clean) }
+        }
+    }
+
+    fun refreshNvidiaModels() {
+        viewModelScope.launch {
+            _agent.update { it.copy(loadingNvidiaModels = true, nvidiaModelsError = null) }
+            val res = container.agentEngine.fetchNvidiaModels()
+            res.fold(
+                onSuccess = { models ->
+                    _agent.update { st ->
+                        val merged = (if (st.selectedNvidiaModel in models) models else listOf(st.selectedNvidiaModel) + models).distinct()
+                        st.copy(
+                            nvidiaModels = merged,
+                            loadingNvidiaModels = false,
+                            nvidiaModelsError = null
+                        )
+                    }
+                    postToast("Loaded ${models.size} NVIDIA models")
+                },
+                onFailure = { e ->
+                    _agent.update {
+                        it.copy(
+                            loadingNvidiaModels = false,
+                            nvidiaModelsError = e.message ?: "Failed to load NVIDIA models"
+                        )
+                    }
+                }
+            )
         }
     }
 
@@ -807,6 +867,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                     history = priorHistory,
                     ctx = ctx,
                     anthropicApiKey = anthropicApiKey.value,
+                    nvidiaModelId = _agent.value.selectedNvidiaModel,
                     onStepUpdate = { steps ->
                         updateAgentMessage(assistantMsgId) { msg ->
                             msg.copy(steps = steps)

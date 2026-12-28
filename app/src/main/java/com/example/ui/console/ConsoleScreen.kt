@@ -102,6 +102,8 @@ fun ConsoleScreen(
     wsPtyActiveEndpoint: String,
     onSelectMode: (Int) -> Unit,
     onSelectAgentBackend: (AgentBackend) -> Unit,
+    onSelectNvidiaModel: (String) -> Unit,
+    onRefreshNvidiaModels: () -> Unit,
     onRefreshClaudeAuth: () -> Unit,
     onLaunchClaudeSignIn: () -> Unit,
     onSendAgentPrompt: (String) -> Unit,
@@ -154,6 +156,8 @@ fun ConsoleScreen(
             0 -> AgentPane(
                 state = agentState,
                 onSelectBackend = onSelectAgentBackend,
+                onSelectNvidiaModel = onSelectNvidiaModel,
+                onRefreshNvidiaModels = onRefreshNvidiaModels,
                 onRefreshClaudeAuth = onRefreshClaudeAuth,
                 onLaunchClaudeSignIn = onLaunchClaudeSignIn,
                 onSendPrompt = onSendAgentPrompt,

@@ -62,6 +62,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -104,6 +106,8 @@ fun AgentPane(
     state: AgentUiState,
     seedPrompt: String = "",
     onSelectBackend: (AgentBackend) -> Unit,
+    onSelectNvidiaModel: (String) -> Unit,
+    onRefreshNvidiaModels: () -> Unit,
     onRefreshClaudeAuth: () -> Unit,
     onLaunchClaudeSignIn: () -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -112,6 +116,7 @@ fun AgentPane(
     modifier: Modifier = Modifier
 ) {
     var inputDraft by remember(seedPrompt) { mutableStateOf(seedPrompt) }
+    var nvidiaMenuExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text?.length) {
@@ -174,6 +179,137 @@ fun AgentPane(
                         contentDescription = "Clear agent chat",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        // NVIDIA NIM Model Selector & Key Status Banner
+        if (state.selectedBackend == AgentBackend.NVIDIA) {
+            val accent = if (state.nvidiaKeyConfigured) EmeraldOnline else AmberPivot
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = accent.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatusDot(accent, size = 7.dp)
+                            Column {
+                                Text(
+                                    text = "NVIDIA NIM (${state.nvidiaModels.size} models)",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = accent
+                                )
+                                Text(
+                                    text = when {
+                                        !state.nvidiaKeyConfigured -> "Set NVIDIA_API_KEY in AI Studio Secrets panel"
+                                        state.nvidiaModelsError != null -> state.nvidiaModelsError
+                                        else -> state.selectedNvidiaModel
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = onRefreshNvidiaModels,
+                                enabled = state.nvidiaKeyConfigured && !state.loadingNvidiaModels,
+                                modifier = Modifier.testTag("nvidia_refresh_models_button")
+                            ) {
+                                if (state.loadingNvidiaModels) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = accent
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Rounded.Refresh,
+                                        contentDescription = "Fetch live NVIDIA models",
+                                        tint = accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Box {
+                                OutlinedButton(
+                                    onClick = { nvidiaMenuExpanded = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("nvidia_model_dropdown_button")
+                                ) {
+                                    Text("Models", style = MaterialTheme.typography.labelSmall, color = accent)
+                                    Icon(
+                                        Icons.Rounded.ExpandMore,
+                                        contentDescription = "Pick NVIDIA model",
+                                        tint = accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = nvidiaMenuExpanded,
+                                    onDismissRequest = { nvidiaMenuExpanded = false }
+                                ) {
+                                    state.nvidiaModels.take(40).forEach { modelId ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = modelId,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = MonoFont,
+                                                        fontWeight = if (modelId == state.selectedNvidiaModel) FontWeight.Bold else FontWeight.Normal
+                                                    ),
+                                                    color = if (modelId == state.selectedNvidiaModel) EmeraldOnline else MaterialTheme.colorScheme.onSurface
+                                                )
+                                            },
+                                            onClick = {
+                                                nvidiaMenuExpanded = false
+                                                onSelectNvidiaModel(modelId)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.nvidiaModels.take(8).forEach { modelId ->
+                            val shortName = modelId.substringAfterLast('/')
+                            FilterChip(
+                                selected = state.selectedNvidiaModel == modelId,
+                                onClick = { onSelectNvidiaModel(modelId) },
+                                label = {
+                                    Text(
+                                        shortName,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont)
+                                    )
+                                },
+                                modifier = Modifier.testTag("nvidia_chip_${shortName}")
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -646,6 +782,8 @@ fun AskRingBottomSheet(
     onDismiss: () -> Unit,
     onOpenFullConsole: () -> Unit,
     onSelectBackend: (AgentBackend) -> Unit,
+    onSelectNvidiaModel: (String) -> Unit,
+    onRefreshNvidiaModels: () -> Unit,
     onRefreshClaudeAuth: () -> Unit,
     onLaunchClaudeSignIn: () -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -709,6 +847,8 @@ fun AskRingBottomSheet(
                 state = state,
                 seedPrompt = state.askSheetSeed,
                 onSelectBackend = onSelectBackend,
+                onSelectNvidiaModel = onSelectNvidiaModel,
+                onRefreshNvidiaModels = onRefreshNvidiaModels,
                 onRefreshClaudeAuth = onRefreshClaudeAuth,
                 onLaunchClaudeSignIn = onLaunchClaudeSignIn,
                 onSendPrompt = onSendPrompt,

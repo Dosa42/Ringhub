@@ -5,12 +5,15 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import com.example.BuildConfig
 import com.example.data.mcp.RingRepository
 import com.example.data.model.A8HealthSnapshot
 import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.ClaudeAuthState
+import com.example.data.model.DEFAULT_NVIDIA_MODEL
+import com.example.data.model.DEFAULT_NVIDIA_MODELS
 import com.example.data.model.MacroEntity
 import com.example.data.model.NodeId
 import com.example.data.model.PcHealthSnapshot
@@ -248,17 +251,58 @@ class RingAgentEngine(
         }
     }
 
+    fun getNvidiaApiKey(): String {
+        val raw = BuildConfig.NVIDIA_API_KEY.trim()
+        return if (raw.isBlank() || raw == "NVIDIA_API_KEY_DEFAULT_VALUE") "" else raw
+    }
+
+    fun isNvidiaKeyConfigured(): Boolean = getNvidiaApiKey().isNotEmpty()
+
+    suspend fun fetchNvidiaModels(): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val apiKey = getNvidiaApiKey()
+            if (apiKey.isEmpty()) {
+                throw IllegalStateException("NVIDIA_API_KEY is missing. Add NVIDIA_API_KEY in AI Studio Secrets panel.")
+            }
+            val req = Request.Builder()
+                .url("https://integrate.api.nvidia.com/v1/models")
+                .header("Authorization", "Bearer $apiKey")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            val json = HttpClients.commandClient.newCall(req).execute().use { resp ->
+                val str = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("NVIDIA /models HTTP ${resp.code}: ${str.take(280)}")
+                }
+                JSONObject(str)
+            }
+            val data = json.optJSONArray("data") ?: JSONArray()
+            val remoteIds = (0 until data.length())
+                .mapNotNull { data.optJSONObject(it)?.optString("id")?.trim() }
+                .filter { it.isNotBlank() }
+                .sorted()
+            if (remoteIds.isEmpty()) {
+                DEFAULT_NVIDIA_MODELS
+            } else {
+                (DEFAULT_NVIDIA_MODELS.filter { it in remoteIds } + remoteIds).distinct()
+            }
+        }
+    }
+
     suspend fun runTurn(
         backend: AgentBackend,
         userPrompt: String,
         history: List<AgentMessage>,
         ctx: RingContextSnapshot,
         anthropicApiKey: String,
+        nvidiaModelId: String = DEFAULT_NVIDIA_MODEL,
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
         onTextDelta: (String) -> Unit
     ): Pair<String, String> {
         return when (backend) {
             AgentBackend.GEMINI -> runGeminiLoop(userPrompt, history, ctx, onStepUpdate, onTextDelta)
+            AgentBackend.NVIDIA -> runNvidiaLoop(userPrompt, history, ctx, nvidiaModelId, onStepUpdate, onTextDelta)
             AgentBackend.CLAUDE_CODE -> runClaudeCodeCli(userPrompt, ctx, onStepUpdate, onTextDelta)
             AgentBackend.CLAUDE_API -> runClaudeApiLoop(userPrompt, history, ctx, anthropicApiKey, onStepUpdate, onTextDelta)
         }
@@ -709,6 +753,154 @@ class RingAgentEngine(
         finalReply to modelId
     }
 
+    private suspend fun runNvidiaLoop(
+        userPrompt: String,
+        history: List<AgentMessage>,
+        ctx: RingContextSnapshot,
+        modelId: String,
+        onStepUpdate: (List<AgentTraceStep>) -> Unit,
+        onTextDelta: (String) -> Unit
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val apiKey = getNvidiaApiKey()
+        if (apiKey.isEmpty()) {
+            throw IllegalStateException(
+                "NVIDIA_API_KEY is not configured. Add NVIDIA_API_KEY in the AI Studio Secrets panel and rebuild."
+            )
+        }
+
+        val activeModel = modelId.trim().ifBlank { DEFAULT_NVIDIA_MODEL }
+        val steps = mutableListOf<AgentTraceStep>()
+        val messagesArr = JSONArray().apply {
+            put(
+                JSONObject()
+                    .put("role", "system")
+                    .put("content", buildSystemPrompt(ctx))
+            )
+            history.takeLast(6).forEach { m ->
+                if (m.role == "user" || m.role == "assistant") {
+                    put(
+                        JSONObject()
+                            .put("role", m.role)
+                            .put("content", m.text)
+                    )
+                }
+            }
+            put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("content", userPrompt)
+            )
+        }
+
+        val openAiTools = buildOpenAiToolsSchema()
+        var toolsSupported = true
+        var finalReply = ""
+
+        for (stepIdx in 0 until MAX_AGENT_STEPS) {
+            currentCoroutineContext().ensureActive()
+
+            val bodyJson = JSONObject()
+                .put("model", activeModel)
+                .put("messages", messagesArr)
+                .put("temperature", 0.2)
+                .put("max_tokens", 4096)
+
+            if (toolsSupported) {
+                bodyJson.put("tools", openAiTools)
+                bodyJson.put("tool_choice", "auto")
+            }
+
+            val req = Request.Builder()
+                .url("https://integrate.api.nvidia.com/v1/chat/completions")
+                .header("Authorization", "Bearer $apiKey")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(bodyJson.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            val (httpCode, rawResp) = HttpClients.commandClient.newCall(req).execute().use { resp ->
+                resp.code to (resp.body?.string().orEmpty())
+            }
+
+            if (httpCode !in 200..299) {
+                // Some NVIDIA NIM reasoning/chat models reject `tools` — retry once without tools.
+                if (toolsSupported && (httpCode == 400 || httpCode == 422) &&
+                    (rawResp.contains("tool", ignoreCase = true) || rawResp.contains("function", ignoreCase = true))
+                ) {
+                    toolsSupported = false
+                    continue
+                }
+                throw IllegalStateException("NVIDIA NIM HTTP $httpCode: ${rawResp.take(400)}")
+            }
+
+            val respJson = JSONObject(rawResp)
+            val choiceMsg = respJson.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?: throw IllegalStateException("NVIDIA NIM returned empty choices")
+
+            val assistantContent = choiceMsg.optString("content", "").takeIf { it != "null" }.orEmpty()
+            val toolCalls = choiceMsg.optJSONArray("tool_calls")
+
+            messagesArr.put(choiceMsg)
+
+            if (assistantContent.isNotBlank()) {
+                finalReply = assistantContent
+                onTextDelta(finalReply)
+            }
+
+            if (toolCalls == null || toolCalls.length() == 0) {
+                break
+            }
+
+            for (i in 0 until toolCalls.length()) {
+                currentCoroutineContext().ensureActive()
+                val tc = toolCalls.optJSONObject(i) ?: continue
+                val tcId = tc.optString("id", UUID.randomUUID().toString())
+                val fn = tc.optJSONObject("function") ?: continue
+                val toolName = fn.optString("name", "")
+                val argsStr = fn.optString("arguments", "{}")
+
+                val stepId = UUID.randomUUID().toString()
+                val pending = AgentTraceStep(
+                    id = stepId,
+                    toolName = toolName,
+                    nodeLabel = inferNodeLabel(toolName, argsStr),
+                    argsSummary = argsStr.take(180),
+                    isRunning = true
+                )
+                steps.add(pending)
+                onStepUpdate(steps.toList())
+
+                val executed = executeTool(toolName, argsStr, ctx)
+                val done = pending.copy(
+                    routeUsed = executed.routeUsed,
+                    outputPreview = executed.output.take(1200),
+                    base64Image = executed.base64Image,
+                    elapsedMs = executed.elapsedMs,
+                    success = executed.success,
+                    isRunning = false
+                )
+                val idx = steps.indexOfFirst { it.id == stepId }
+                if (idx >= 0) steps[idx] = done
+                onStepUpdate(steps.toList())
+
+                messagesArr.put(
+                    JSONObject()
+                        .put("role", "tool")
+                        .put("tool_call_id", tcId)
+                        .put("content", executed.output.take(4000))
+                )
+            }
+        }
+
+        if (finalReply.isBlank()) {
+            finalReply = "Completed ${steps.size} tool step(s) on $activeModel."
+            onTextDelta(finalReply)
+        }
+        finalReply to activeModel
+    }
+
     private data class ToolExecOutcome(
         val success: Boolean,
         val output: String,
@@ -1058,5 +1250,25 @@ class RingAgentEngine(
                 )
             )
         }
+    }
+
+    private fun buildOpenAiToolsSchema(): JSONArray {
+        val anthropicTools = buildAnthropicToolsSchema()
+        val openAiArr = JSONArray()
+        for (i in 0 until anthropicTools.length()) {
+            val item = anthropicTools.optJSONObject(i) ?: continue
+            openAiArr.put(
+                JSONObject()
+                    .put("type", "function")
+                    .put(
+                        "function",
+                        JSONObject()
+                            .put("name", item.optString("name"))
+                            .put("description", item.optString("description"))
+                            .put("parameters", item.optJSONObject("input_schema") ?: JSONObject())
+                    )
+            )
+        }
+        return openAiArr
     }
 }

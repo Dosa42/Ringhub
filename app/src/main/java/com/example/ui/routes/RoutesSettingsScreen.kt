@@ -71,8 +71,13 @@ import com.example.ui.theme.VioletMcp
 fun RoutesSettingsScreen(
     config: RingConfig,
     anthropicApiKey: String,
+    nvidiaKeyConfigured: Boolean,
+    nvidiaModels: List<String>,
+    loadingNvidiaModels: Boolean,
     onUpdateConfig: ((RingConfig) -> RingConfig) -> Unit,
     onSaveAnthropicApiKey: (String) -> Unit,
+    onSelectNvidiaModel: (String) -> Unit,
+    onRefreshNvidiaModels: () -> Unit,
     onMoveRoutePriority: (NodeId, String, Int) -> Unit,
     onUpdateRouteEntry: (NodeId, TransportRoute) -> Unit,
     onAddCustomEndpoint: (String, String, ServerKind) -> Unit,
@@ -125,7 +130,7 @@ fun RoutesSettingsScreen(
         // AI Agent & Claude Settings
         item {
             RingPanel(borderColor = VioletMcp.copy(alpha = 0.45f)) {
-                Text("AI AGENT & CLAUDE", style = MaterialTheme.typography.labelSmall, color = VioletMcp)
+                Text("AI AGENT, NVIDIA NIM & CLAUDE", style = MaterialTheme.typography.labelSmall, color = VioletMcp)
                 Text(
                     "Default Agent Backend",
                     style = MaterialTheme.typography.labelSmall,
@@ -145,6 +150,49 @@ fun RoutesSettingsScreen(
                             },
                             label = { Text(backend.label, style = MaterialTheme.typography.labelSmall) },
                             modifier = Modifier.testTag("settings_backend_${backend.name.lowercase()}")
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "NVIDIA NIM Model (${config.nvidiaModelId.substringAfterLast('/')})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (nvidiaKeyConfigured) EmeraldOnline else AmberPivot
+                        )
+                        Text(
+                            if (nvidiaKeyConfigured) "NVIDIA_API_KEY loaded from AI Studio Secrets" else "Add NVIDIA_API_KEY in AI Studio Secrets panel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = onRefreshNvidiaModels,
+                        enabled = nvidiaKeyConfigured && !loadingNvidiaModels
+                    ) {
+                        Text(if (loadingNvidiaModels) "Syncing..." else "Fetch Models", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    nvidiaModels.take(10).forEach { modelId ->
+                        FilterChip(
+                            selected = config.nvidiaModelId == modelId,
+                            onClick = { onSelectNvidiaModel(modelId) },
+                            label = {
+                                Text(
+                                    modelId.substringAfterLast('/'),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont)
+                                )
+                            }
                         )
                     }
                 }

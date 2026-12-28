@@ -221,6 +221,8 @@ class MainActivity : ComponentActivity() {
                                 wsPtyActiveEndpoint = wsPtyActiveEndpoint,
                                 onSelectMode = viewModel::setConsoleMode,
                                 onSelectAgentBackend = viewModel::selectAgentBackend,
+                                onSelectNvidiaModel = viewModel::selectNvidiaModel,
+                                onRefreshNvidiaModels = viewModel::refreshNvidiaModels,
                                 onRefreshClaudeAuth = viewModel::refreshClaudeAuth,
                                 onLaunchClaudeSignIn = {
                                     viewModel.launchCommandInWebPty("claude auth login\n")
@@ -249,8 +251,13 @@ class MainActivity : ComponentActivity() {
                             RingTab.ROUTES -> RoutesSettingsScreen(
                                 config = config,
                                 anthropicApiKey = anthropicApiKey,
+                                nvidiaKeyConfigured = agent.nvidiaKeyConfigured,
+                                nvidiaModels = agent.nvidiaModels,
+                                loadingNvidiaModels = agent.loadingNvidiaModels,
                                 onUpdateConfig = viewModel::updateConfig,
                                 onSaveAnthropicApiKey = viewModel::saveAnthropicApiKey,
+                                onSelectNvidiaModel = viewModel::selectNvidiaModel,
+                                onRefreshNvidiaModels = viewModel::refreshNvidiaModels,
                                 onMoveRoutePriority = viewModel::moveRoutePriority,
                                 onUpdateRouteEntry = viewModel::updateRouteEntry,
                                 onAddCustomEndpoint = viewModel::addCustomEndpoint,
@@ -274,6 +281,8 @@ class MainActivity : ComponentActivity() {
                             navigateToTab(RingTab.CONSOLE)
                         },
                         onSelectBackend = viewModel::selectAgentBackend,
+                        onSelectNvidiaModel = viewModel::selectNvidiaModel,
+                        onRefreshNvidiaModels = viewModel::refreshNvidiaModels,
                         onRefreshClaudeAuth = viewModel::refreshClaudeAuth,
                         onLaunchClaudeSignIn = {
                             viewModel.dismissAskRingSheet()
