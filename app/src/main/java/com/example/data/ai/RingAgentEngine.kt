@@ -14,6 +14,8 @@ import com.example.data.model.AgentTraceStep
 import com.example.data.model.ClaudeAuthPreference
 import com.example.data.model.ClaudeAuthState
 import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
+import com.example.data.model.DEFAULT_GEMINI_FALLBACK_MODEL
+import com.example.data.model.DEFAULT_GEMINI_PRIMARY_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODELS
 import com.example.data.model.MacroEntity
@@ -28,32 +30,49 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.FunctionCallPart
+import com.google.firebase.ai.type.FunctionDeclaration
+import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.Part
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray as KxJsonArray
+import kotlinx.serialization.json.JsonElement as KxJsonElement
+import kotlinx.serialization.json.JsonNull as KxJsonNull
+import kotlinx.serialization.json.JsonObject as KxJsonObject
+import kotlinx.serialization.json.JsonPrimitive as KxJsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put as kxPut
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "RingAgentEngine"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-private const val MAX_AGENT_STEPS = 10
+private const val PRIMARY_TIMEOUT_MS = 30_000L
+private const val FALLBACK_TIMEOUT_MS = 40_000L
+private const val HISTORY_WINDOW = 12
+private const val HISTORY_CHAR_LIMIT = 2_000
+private const val TOOL_OUTPUT_CHAR_LIMIT = 12_000
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -84,90 +103,117 @@ class RingAgentEngine(
     private val claudeOAuthManager: ClaudeOAuthManager
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val geminiModelCache = ConcurrentHashMap<String, GenerativeModel>()
 
-    private val toolNames = listOf(
-        "get_ring_status",
-        "run_pc_shell",
-        "run_a8_shell",
-        "list_mcp_tools",
-        "call_mcp_tool",
-        "list_files",
-        "read_file",
-        "transfer_file",
-        "run_macro"
+    private val geminiTools: Tool by lazy {
+        Tool.functionDeclarations(buildGeminiFunctionDeclarations())
+    }
+
+    private fun buildGeminiFunctionDeclarations(): List<FunctionDeclaration> = listOf(
+        FunctionDeclaration(
+            name = "get_ring_status",
+            description = "Fetch live PC, A8, and S23 connectivity & health snapshot.",
+            parameters = emptyMap()
+        ),
+        FunctionDeclaration(
+            name = "run_pc_shell",
+            description = "Run unrestricted bash command on omarchy PC (auto-fails over & pivots via A8).",
+            parameters = mapOf(
+                "command" to Schema.string("Shell command to execute on omarchy PC."),
+                "force_pivot_via_a8" to Schema.boolean("Force routing through Galaxy A8 pivot.")
+            ),
+            optionalParameters = listOf("force_pivot_via_a8")
+        ),
+        FunctionDeclaration(
+            name = "run_a8_shell",
+            description = "Run unrestricted sh command as root on Galaxy A8.",
+            parameters = mapOf(
+                "command" to Schema.string("Shell command to execute on Galaxy A8."),
+                "force_pivot_via_pc" to Schema.boolean("Force routing through omarchy PC pivot.")
+            ),
+            optionalParameters = listOf("force_pivot_via_pc")
+        ),
+        FunctionDeclaration(
+            name = "list_mcp_tools",
+            description = "List tools on TUNNEL_HUB, OMARCHY, A8_MCP, or a custom MCP URL.",
+            parameters = mapOf(
+                "server" to Schema.string("Server alias (TUNNEL_HUB, OMARCHY, A8_MCP) or full URL.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "call_mcp_tool",
+            description = "Invoke an MCP tool on TUNNEL_HUB, OMARCHY, A8_MCP, or a custom URL.",
+            parameters = mapOf(
+                "server" to Schema.string("Server alias (TUNNEL_HUB, OMARCHY, A8_MCP) or full URL."),
+                "tool_name" to Schema.string("Exact MCP tool name to invoke."),
+                "arguments_json" to Schema.string("JSON object string of arguments for the tool.")
+            ),
+            optionalParameters = listOf("arguments_json")
+        ),
+        FunctionDeclaration(
+            name = "list_files",
+            description = "List directory entries on S23, PC, or A8.",
+            parameters = mapOf(
+                "node" to Schema.enumeration(listOf("S23", "PC", "A8"), "Target node."),
+                "path" to Schema.string("Directory path (or app://downloads / SAF URI on S23).")
+            )
+        ),
+        FunctionDeclaration(
+            name = "read_file",
+            description = "Read a text file (size-guarded up to 1 MiB) from S23, PC, or A8.",
+            parameters = mapOf(
+                "node" to Schema.enumeration(listOf("S23", "PC", "A8"), "Target node."),
+                "path" to Schema.string("Absolute file path or SAF URI.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "transfer_file",
+            description = "Queue a file transfer between S23, PC, and A8.",
+            parameters = mapOf(
+                "source_node" to Schema.enumeration(listOf("S23", "PC", "A8"), "Source node."),
+                "source_path" to Schema.string("Source file path or SAF URI."),
+                "target_node" to Schema.enumeration(listOf("S23", "PC", "A8"), "Destination node."),
+                "target_dir" to Schema.string("Optional destination folder path or SAF URI.")
+            ),
+            optionalParameters = listOf("target_dir")
+        ),
+        FunctionDeclaration(
+            name = "run_macro",
+            description = "Run a saved RingHub macro by title or specialAction.",
+            parameters = mapOf(
+                "title_or_action" to Schema.string("Macro title or specialAction identifier.")
+            )
+        )
     )
 
-    private val plannerSchema by lazy {
-        Schema.obj(
-            properties = mapOf(
-                "decision" to Schema.enumeration(
-                    values = listOf("CALL_TOOLS", "READY_TO_ANSWER"),
-                    description = "Choose CALL_TOOLS to invoke one or more RingHub tools, or READY_TO_ANSWER once you have enough information to answer the user."
-                ),
-                "thought" to Schema.string(
-                    description = "Brief reasoning for this step."
-                ),
-                "tool_calls" to Schema.array(
-                    items = Schema.obj(
-                        properties = mapOf(
-                            "tool_name" to Schema.enumeration(
-                                values = toolNames,
-                                description = "Exact RingHub tool to execute."
-                            ),
-                            "arguments_json" to Schema.string(
-                                description = "Valid JSON object string of arguments for the tool."
-                            )
-                        )
-                    ),
-                    description = "Tools to run in sequence for this step (empty if READY_TO_ANSWER)."
-                )
-            ),
-            optionalProperties = listOf("tool_calls")
-        )
-    }
-
-    private fun plannerConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = plannerSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
+    private fun getOrCreateGeminiModel(modelId: String): GenerativeModel {
+        val cleanId = modelId.trim().ifBlank { DEFAULT_GEMINI_PRIMARY_MODEL }
+        val level = thinkingLevelForGeminiModel(cleanId)
+        val cacheKey = "$cleanId|$level"
+        return geminiModelCache.getOrPut(cacheKey) {
+            Firebase.ai.generativeModel(
+                modelName = cleanId,
+                generationConfig = generationConfig {
+                    maxOutputTokens = 8192
+                    thinkingConfig = thinkingConfig {
+                        thinkingLevel = level
+                    }
+                },
+                tools = listOf(geminiTools)
+            )
         }
     }
 
-    private fun responderConfig(level: ThinkingLevel) = generationConfig {
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
+    companion object {
+        internal fun thinkingLevelForGeminiModel(modelId: String): ThinkingLevel {
+            val normalized = modelId.trim().lowercase()
+            return if (normalized.contains("flash-lite")) {
+                ThinkingLevel.MINIMAL
+            } else {
+                // gemini-4-hydrogen and gemini-3.8-flash must never use MINIMAL
+                ThinkingLevel.LOW
+            }
         }
-    }
-
-    private val primaryPlannerModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = plannerConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackPlannerModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = plannerConfig(ThinkingLevel.MINIMAL)
-        )
-    }
-
-    private val primaryResponderModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = responderConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackResponderModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = responderConfig(ThinkingLevel.MINIMAL)
-        )
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -185,18 +231,19 @@ class RingAgentEngine(
 
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
-        fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T
+        fallback: GenerativeModel?,
+        block: suspend (GenerativeModel, Boolean) -> T
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
+            if (fallback == null) throw e
             Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+            if (fallback == null || !isTransientAiFailure(e)) {
                 val diag = AppCheckStatusHolder.current
                 val msg = e.message.orEmpty()
                 if (diag.isPlaceholderFirebase || "app check" in msg.lowercase() || "403" in msg) {
@@ -209,7 +256,7 @@ class RingAgentEngine(
             }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true) }
     }
 
     suspend fun checkClaudeAuth(ctx: RingContextSnapshot): ClaudeAuthState = withContext(Dispatchers.IO) {
@@ -340,6 +387,28 @@ class RingAgentEngine(
         }
     }
 
+    private fun kxElementToJsonValue(el: KxJsonElement): Any = when (el) {
+        is KxJsonNull -> JSONObject.NULL
+        is KxJsonPrimitive -> when {
+            el.isString -> el.content
+            el.content.equals("true", ignoreCase = true) -> true
+            el.content.equals("false", ignoreCase = true) -> false
+            else -> el.content.toLongOrNull() ?: el.content.toDoubleOrNull() ?: el.content
+        }
+        is KxJsonObject -> JSONObject().apply {
+            el.forEach { (k, v) -> put(k, kxElementToJsonValue(v)) }
+        }
+        is KxJsonArray -> JSONArray().apply {
+            el.forEach { put(kxElementToJsonValue(it)) }
+        }
+    }
+
+    private fun functionCallArgsToJsonString(args: Map<String, KxJsonElement>): String {
+        val obj = JSONObject()
+        args.forEach { (k, v) -> obj.put(k, kxElementToJsonValue(v)) }
+        return obj.toString()
+    }
+
     private suspend fun runGeminiLoop(
         userPrompt: String,
         history: List<AgentMessage>,
@@ -347,70 +416,96 @@ class RingAgentEngine(
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
         onTextDelta: (String) -> Unit
     ): Pair<String, String> {
-        val steps = mutableListOf<AgentTraceStep>()
-        val transcript = StringBuilder()
-        var latestBitmap: Bitmap? = null
-        var modelUsedLabel = "gemini-4-hydrogen"
+        val primaryId = ctx.config.geminiPrimaryModel.trim().ifBlank { DEFAULT_GEMINI_PRIMARY_MODEL }
+        val fallbackId = ctx.config.geminiFallbackModel.trim().ifBlank { DEFAULT_GEMINI_FALLBACK_MODEL }
+        val maxSteps = ctx.config.maxAgentSteps.coerceIn(4, 32)
+        val primaryModel = getOrCreateGeminiModel(primaryId)
+        val fallbackModel = if (fallbackId.equals(primaryId, ignoreCase = true)) null else getOrCreateGeminiModel(fallbackId)
 
-        val recentHistory = history.takeLast(6).joinToString("\n") { m ->
-            "${m.role.uppercase()}: ${m.text.take(600)}"
+        val steps = mutableListOf<AgentTraceStep>()
+        var modelUsedLabel = primaryId
+
+        val conversation = mutableListOf<Content>()
+        conversation += content(role = "user") {
+            text(
+                buildString {
+                    appendLine(buildSystemPrompt(ctx))
+                    appendLine("\nUse the declared native RingHub function calls to inspect real node state, recover from route failures, and execute actions before answering.")
+                }
+            )
+        }
+        conversation += content(role = "model") {
+            text("Understood. I will use RingHub native tool calls to inspect and act across S23, omarchy PC, and Galaxy A8.")
         }
 
-        val systemContext = buildSystemPrompt(ctx)
+        history.takeLast(HISTORY_WINDOW).forEach { m ->
+            if (m.role == "user" || m.role == "assistant") {
+                val r = if (m.role == "user") "user" else "model"
+                conversation += content(role = r) { text(m.text.take(HISTORY_CHAR_LIMIT)) }
+            }
+        }
+        conversation += content(role = "user") { text(userPrompt) }
 
-        for (stepIdx in 0 until MAX_AGENT_STEPS) {
+        val accumulatedReply = StringBuilder()
+
+        for (stepIdx in 0 until maxSteps) {
             currentCoroutineContext().ensureActive()
 
-            val plannerPromptText = buildString {
-                appendLine(systemContext)
-                if (recentHistory.isNotBlank()) {
-                    appendLine("\nRECENT CHAT:")
-                    appendLine(recentHistory)
+            data class TurnStreamOutcome(
+                val text: String,
+                val modelParts: List<Part>,
+                val functionCalls: List<FunctionCallPart>
+            )
+
+            val turnResult = runWithFallback(primaryModel, fallbackModel) { model, usedFallback ->
+                if (usedFallback) modelUsedLabel = fallbackId
+                val stepText = StringBuilder()
+                val modelParts = mutableListOf<Part>()
+                val calls = mutableListOf<FunctionCallPart>()
+
+                val streamPrefix = if (accumulatedReply.isNotEmpty()) "${accumulatedReply}\n\n" else ""
+                model.generateContentStream(conversation.toList()).collect { chunk ->
+                    val chunkText = chunk.text
+                    if (!chunkText.isNullOrEmpty()) {
+                        stepText.append(chunkText)
+                        onTextDelta(streamPrefix + stepText.toString())
+                    }
+                    chunk.candidates.firstOrNull()?.content?.parts?.forEach { part ->
+                        if (part is FunctionCallPart) {
+                            calls.add(part)
+                        }
+                        modelParts.add(part)
+                    }
+                    if (chunk.candidates.isEmpty() && chunk.functionCalls.isNotEmpty()) {
+                        calls.addAll(chunk.functionCalls)
+                        modelParts.addAll(chunk.functionCalls)
+                    }
                 }
-                appendLine("\nUSER GOAL:")
-                appendLine(userPrompt)
-                if (transcript.isNotEmpty()) {
-                    appendLine("\nTOOL OBSERVATIONS SO FAR:")
-                    appendLine(transcript.toString())
-                }
-                appendLine("\nDecide next action (step ${stepIdx + 1}/$MAX_AGENT_STEPS). Use CALL_TOOLS to inspect or act, or READY_TO_ANSWER when done.")
+                TurnStreamOutcome(stepText.toString(), modelParts, calls)
             }
 
-            val plannerContent: Content = content {
-                if (latestBitmap != null) {
-                    image(latestBitmap!!)
-                }
-                text(plannerPromptText)
+            if (turnResult.text.isNotBlank()) {
+                if (accumulatedReply.isNotEmpty()) accumulatedReply.append("\n\n")
+                accumulatedReply.append(turnResult.text)
+                onTextDelta(accumulatedReply.toString())
             }
 
-            val rawPlanJson = runWithFallback(primaryPlannerModel, fallbackPlannerModel) { model ->
-                if (model == fallbackPlannerModel) modelUsedLabel = "gemini-3.5-flash-lite"
-                val buf = StringBuilder()
-                model.generateContentStream(plannerContent).collect { chunk ->
-                    buf.append(chunk.text.orEmpty())
-                }
-                buf.toString()
-            }
-
-            if (rawPlanJson.isBlank()) {
-                throw IllegalStateException("Gemini planner returned an empty response.")
-            }
-
-            val planObj = JSONObject(rawPlanJson)
-            val decision = planObj.optString("decision", "READY_TO_ANSWER")
-            val callsArr = planObj.optJSONArray("tool_calls") ?: JSONArray()
-
-            if (decision == "READY_TO_ANSWER" || callsArr.length() == 0) {
+            if (turnResult.functionCalls.isEmpty()) {
                 break
             }
 
-            for (i in 0 until callsArr.length()) {
-                currentCoroutineContext().ensureActive()
-                val callObj = callsArr.optJSONObject(i) ?: continue
-                val toolName = callObj.optString("tool_name", "")
-                val argsRaw = callObj.optString("arguments_json", "{}")
-                if (toolName.isBlank()) continue
+            // Preserve model Content (including FunctionCallPart + thought signatures) verbatim
+            conversation += content(role = "model") {
+                turnResult.modelParts.forEach { part(it) }
+            }
 
+            val responseParts = mutableListOf<Part>()
+            val attachedBitmaps = mutableListOf<Pair<String, Bitmap>>()
+
+            for (fc in turnResult.functionCalls) {
+                currentCoroutineContext().ensureActive()
+                val toolName = fc.name
+                val argsRaw = functionCallArgsToJsonString(fc.args)
                 val stepId = UUID.randomUUID().toString()
                 val pendingStep = AgentTraceStep(
                     id = stepId,
@@ -436,55 +531,40 @@ class RingAgentEngine(
                 onStepUpdate(steps.toList())
 
                 if (!executed.base64Image.isNullOrBlank()) {
-                    decodeBitmap(executed.base64Image)?.let { latestBitmap = it }
+                    decodeBitmap(executed.base64Image)?.let { attachedBitmaps.add(toolName to it) }
                 }
 
-                transcript.appendLine("--- TOOL: $toolName args=$argsRaw ---")
-                transcript.appendLine("success=${executed.success} route=${executed.routeUsed} elapsed=${executed.elapsedMs}ms")
-                transcript.appendLine(executed.output.take(3500))
-                if (!executed.base64Image.isNullOrBlank()) {
-                    transcript.appendLine("[Image attached for multimodal inspection]")
+                val responseJson: KxJsonObject = buildJsonObject {
+                    kxPut("success", executed.success)
+                    kxPut("route_used", executed.routeUsed)
+                    kxPut("elapsed_ms", executed.elapsedMs)
+                    kxPut("output", executed.output.take(TOOL_OUTPUT_CHAR_LIMIT))
+                    if (!executed.base64Image.isNullOrBlank()) {
+                        kxPut("image_attached", true)
+                    }
+                }
+                responseParts.add(FunctionResponsePart(name = toolName, response = responseJson, id = fc.id))
+            }
+
+            conversation += content(role = "user") {
+                responseParts.forEach { part(it) }
+            }
+            if (attachedBitmaps.isNotEmpty()) {
+                conversation += content(role = "user") {
+                    attachedBitmaps.forEach { (toolName, bmp) ->
+                        image(bmp)
+                        text("Image returned by tool `$toolName` for visual inspection.")
+                    }
                 }
             }
         }
 
-        val finalPromptText = buildString {
-            appendLine(systemContext)
-            if (recentHistory.isNotBlank()) {
-                appendLine("\nRECENT CHAT:")
-                appendLine(recentHistory)
-            }
-            appendLine("\nUSER GOAL:")
-            appendLine(userPrompt)
-            if (transcript.isNotEmpty()) {
-                appendLine("\nEXECUTED TOOL RESULTS:")
-                appendLine(transcript.toString())
-            }
-            appendLine("\nProvide a clear, concise, technical final response summarizing what you checked, what actions ran, which transport route was used, and exact outputs or next steps.")
+        val finalReply = accumulatedReply.toString().ifBlank {
+            if (steps.isNotEmpty()) "Completed ${steps.size} tool step(s)."
+            else throw IllegalStateException("Gemini returned an empty response.")
         }
-
-        val finalContent: Content = content {
-            latestBitmap?.let { image(it) }
-            text(finalPromptText)
-        }
-
-        val fullReply = runWithFallback(primaryResponderModel, fallbackResponderModel) { model ->
-            if (model == fallbackResponderModel) modelUsedLabel = "gemini-3.5-flash-lite"
-            val acc = StringBuilder()
-            model.generateContentStream(finalContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    acc.append(delta)
-                    onTextDelta(acc.toString())
-                }
-            }
-            acc.toString()
-        }
-
-        if (fullReply.isBlank()) {
-            throw IllegalStateException("Gemini returned an empty final response.")
-        }
-        return fullReply to modelUsedLabel
+        onTextDelta(finalReply)
+        return finalReply to "$modelUsedLabel (native tools)"
     }
 
     private suspend fun runClaudeCodeCli(
@@ -506,7 +586,7 @@ class RingAgentEngine(
         onStepUpdate(steps.toList())
 
         val permFlag = if (ctx.config.claudeSkipPermissions) " --dangerously-skip-permissions" else ""
-        val cmd = """
+        val syncCmd = """
             if ! command -v claude >/dev/null 2>&1; then
                 echo "__CLAUDE_MISSING__"
                 exit 127
@@ -515,7 +595,13 @@ class RingAgentEngine(
             claude -p ${FileTransferManager.shellQuote(userPrompt)} --output-format stream-json --verbose$permFlag 2>&1
         """.trimIndent()
 
-        var shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
+        val streamedResult = runClaudeCodeCliStreaming(userPrompt, workDir, permFlag, ctx, runningStep, onStepUpdate, onTextDelta)
+        if (streamedResult != null) {
+            return streamedResult
+        }
+
+        // Fallback to single synchronous shell call if background polling wasn't supported
+        var shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, syncCmd)
         var raw = shellOut.output
 
         if (raw.contains("__CLAUDE_MISSING__")) {
@@ -539,7 +625,7 @@ class RingAgentEngine(
                 claudeOAuthManager.pushToPc(ctx).isSuccess
             } ?: false
             if (syncedRetry) {
-                shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
+                shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, syncCmd)
                 raw = shellOut.output
             }
         }
@@ -559,85 +645,26 @@ class RingAgentEngine(
             throw IllegalStateException("Claude Code requires sign-in on omarchy. Tap 'Sync OAuth to PC' or 'Sign In via PTY' above.")
         }
 
-        // Parse NDJSON stream-json events from Claude Code
         val parsedSteps = mutableListOf<AgentTraceStep>()
         val finalText = StringBuilder()
         var sessionResultText = ""
         var claudeModel = "claude-code"
 
         raw.lineSequence().forEach { line ->
-            val trimmed = line.trim()
-            if (!trimmed.startsWith("{")) return@forEach
-            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@forEach
-            when (obj.optString("type")) {
-                "system" -> {
-                    val m = obj.optString("model")
-                    if (m.isNotBlank()) claudeModel = m
-                }
-                "assistant" -> {
-                    val msg = obj.optJSONObject("message")
-                    val m = msg?.optString("model").orEmpty()
-                    if (m.isNotBlank()) claudeModel = m
-                    val contentArr = msg?.optJSONArray("content")
-                    if (contentArr != null) {
-                        for (i in 0 until contentArr.length()) {
-                            val block = contentArr.optJSONObject(i) ?: continue
-                            when (block.optString("type")) {
-                                "text" -> {
-                                    val t = block.optString("text")
-                                    if (t.isNotBlank()) {
-                                        if (finalText.isNotEmpty()) finalText.append("\n")
-                                        finalText.append(t)
-                                    }
-                                }
-                                "tool_use" -> {
-                                    val tName = block.optString("name", "tool")
-                                    val tId = block.optString("id", UUID.randomUUID().toString())
-                                    val inputStr = block.optJSONObject("input")?.toString() ?: "{}"
-                                    parsedSteps += AgentTraceStep(
-                                        id = tId,
-                                        toolName = "claude:$tName",
-                                        nodeLabel = "PC",
-                                        routeUsed = shellOut.routeUsed,
-                                        argsSummary = inputStr.take(180),
-                                        isRunning = false,
-                                        success = true
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                "user" -> {
-                    val msg = obj.optJSONObject("message")
-                    val contentArr = msg?.optJSONArray("content")
-                    if (contentArr != null) {
-                        for (i in 0 until contentArr.length()) {
-                            val block = contentArr.optJSONObject(i) ?: continue
-                            if (block.optString("type") == "tool_result") {
-                                val useId = block.optString("tool_use_id")
-                                val isErr = block.optBoolean("is_error", false)
-                                val outText = block.opt("content")?.toString().orEmpty()
-                                val idx = parsedSteps.indexOfFirst { it.id == useId }
-                                if (idx >= 0) {
-                                    parsedSteps[idx] = parsedSteps[idx].copy(
-                                        outputPreview = outText.take(800),
-                                        success = !isErr
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                "result" -> {
-                    val r = obj.optString("result")
-                    if (r.isNotBlank()) sessionResultText = r
-                }
-            }
+            val updated = AgentStreamParsers.applyClaudeCliNdjsonLine(
+                line = line,
+                routeUsed = shellOut.routeUsed,
+                parsedSteps = parsedSteps,
+                liveText = finalText,
+                currentModel = claudeModel,
+                currentResult = sessionResultText
+            )
+            claudeModel = updated.first
+            sessionResultText = updated.second
         }
 
         val finalSteps = if (parsedSteps.isNotEmpty()) {
-            parsedSteps
+            parsedSteps.map { it.copy(isRunning = false) }
         } else {
             listOf(
                 runningStep.copy(
@@ -657,6 +684,179 @@ class RingAgentEngine(
         }
         onTextDelta(reply)
         return reply to "$claudeModel (${shellOut.routeUsed})"
+    }
+
+    /**
+     * Runs Claude Code CLI detached on omarchy and polls NDJSON lines incrementally every ~1s
+     * so long tasks emit live trace steps & text and never hit HTTP/ngrok idle timeouts.
+     */
+    private suspend fun runClaudeCodeCliStreaming(
+        userPrompt: String,
+        workDir: String,
+        permFlag: String,
+        ctx: RingContextSnapshot,
+        runningStep: AgentTraceStep,
+        onStepUpdate: (List<AgentTraceStep>) -> Unit,
+        onTextDelta: (String) -> Unit
+    ): Pair<String, String>? {
+        val jobId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val baseTmp = "/tmp/ringhub_claude_$jobId"
+        val logPath = "$baseTmp.ndjson"
+        val exitPath = "$baseTmp.exit"
+        val pidPath = "$baseTmp.pid"
+        val qLog = FileTransferManager.shellQuote(logPath)
+        val qExit = FileTransferManager.shellQuote(exitPath)
+        val qPid = FileTransferManager.shellQuote(pidPath)
+        val qWork = FileTransferManager.shellQuote(workDir)
+        val qPrompt = FileTransferManager.shellQuote(userPrompt)
+
+        val launchCmd = """
+            if ! command -v claude >/dev/null 2>&1; then
+                echo "__CLAUDE_MISSING__"
+                exit 0
+            fi
+            : > $qLog
+            rm -f $qExit $qPid
+            (
+                cd $qWork 2>/dev/null || cd /home/dosa
+                claude -p $qPrompt --output-format stream-json --verbose$permFlag > $qLog 2>&1
+                echo "${'$'}?" > $qExit
+            ) </dev/null >/dev/null 2>&1 &
+            echo "${'$'}!" > $qPid
+            echo "__STREAM_STARTED__"
+        """.trimIndent()
+
+        val startTime = SystemClock.elapsedRealtime()
+        val launchRes = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, launchCmd)
+        if (launchRes.output.contains("__CLAUDE_MISSING__")) {
+            onStepUpdate(
+                listOf(
+                    runningStep.copy(
+                        routeUsed = launchRes.routeUsed,
+                        outputPreview = "claude CLI not found on omarchy",
+                        elapsedMs = launchRes.elapsedMs,
+                        success = false,
+                        isRunning = false
+                    )
+                )
+            )
+            throw IllegalStateException("Claude Code CLI (`claude`) is not installed or not in PATH on omarchy.")
+        }
+        if (!launchRes.success || !launchRes.output.contains("__STREAM_STARTED__")) {
+            return null
+        }
+
+        val parsedSteps = mutableListOf<AgentTraceStep>()
+        val liveText = StringBuilder()
+        val rawAccum = StringBuilder()
+        var sessionResultText = ""
+        var claudeModel = "claude-code"
+        var nextLine = 1
+        var exitCode: Int? = null
+        val routeLabel = launchRes.routeUsed
+        var completedNormally = false
+
+        try {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val pollCmd = """
+                    if [ -f $qExit ]; then echo "__RING_EXIT__:$(cat $qExit 2>/dev/null)"; fi
+                    tail -n +$nextLine $qLog 2>/dev/null || true
+                """.trimIndent()
+                val pollRes = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, pollCmd)
+                if (pollRes.success && pollRes.output.isNotBlank()) {
+                    var emittedText = false
+                    pollRes.output.lineSequence().forEach { line ->
+                        if (line.startsWith("__RING_EXIT__:")) {
+                            exitCode = line.removePrefix("__RING_EXIT__:").trim().toIntOrNull()
+                        } else {
+                            nextLine++
+                            if (line.isNotBlank()) {
+                                rawAccum.appendLine(line)
+                                val prevLen = liveText.length
+                                val updated = AgentStreamParsers.applyClaudeCliNdjsonLine(
+                                    line = line,
+                                    routeUsed = routeLabel,
+                                    parsedSteps = parsedSteps,
+                                    liveText = liveText,
+                                    currentModel = claudeModel,
+                                    currentResult = sessionResultText
+                                )
+                                claudeModel = updated.first
+                                sessionResultText = updated.second
+                                if (liveText.length != prevLen) emittedText = true
+                            }
+                        }
+                    }
+                    if (parsedSteps.isNotEmpty()) {
+                        onStepUpdate(parsedSteps.toList())
+                    }
+                    if (sessionResultText.isNotBlank()) {
+                        onTextDelta(sessionResultText)
+                    } else if (emittedText) {
+                        onTextDelta(liveText.toString())
+                    }
+                }
+                if (exitCode != null) {
+                    completedNormally = true
+                    break
+                }
+                delay(1000L)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                val cleanupCmd = if (completedNormally) {
+                    "rm -f $qLog $qExit $qPid"
+                } else {
+                    "PID=\$(cat $qPid 2>/dev/null); if [ -n \"${'$'}PID\" ]; then kill \"${'$'}PID\" 2>/dev/null || true; fi; rm -f $qLog $qExit $qPid"
+                }
+                runCatching { repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cleanupCmd) }
+            }
+        }
+
+        val elapsed = (SystemClock.elapsedRealtime() - startTime).coerceAtLeast(1L)
+        val rawStr = rawAccum.toString()
+        val finalOk = (exitCode ?: 0) == 0
+
+        if (rawStr.contains("not logged in", ignoreCase = true) ||
+            rawStr.contains("please run claude login", ignoreCase = true) ||
+            (rawStr.contains("authentication", ignoreCase = true) && !finalOk)
+        ) {
+            onStepUpdate(
+                listOf(
+                    runningStep.copy(
+                        routeUsed = routeLabel,
+                        outputPreview = rawStr.take(600),
+                        elapsedMs = elapsed,
+                        success = false,
+                        isRunning = false
+                    )
+                )
+            )
+            throw IllegalStateException("Claude Code requires sign-in on omarchy. Tap 'Sync OAuth to PC' or 'Sign In via PTY' above.")
+        }
+
+        val finalSteps = if (parsedSteps.isNotEmpty()) {
+            parsedSteps.map { it.copy(isRunning = false) }
+        } else {
+            listOf(
+                runningStep.copy(
+                    routeUsed = routeLabel,
+                    outputPreview = rawStr.take(600),
+                    elapsedMs = elapsed,
+                    success = finalOk,
+                    isRunning = false
+                )
+            )
+        }
+        onStepUpdate(finalSteps)
+
+        val reply = sessionResultText.ifBlank { liveText.toString() }.ifBlank { rawStr }
+        if (!finalOk && reply.isBlank()) {
+            throw IllegalStateException("Claude Code exited with code $exitCode ($routeLabel)")
+        }
+        onTextDelta(reply)
+        return reply to "$claudeModel ($routeLabel • live)"
     }
 
     private suspend fun runClaudeApiLoop(
@@ -716,12 +916,12 @@ class RingAgentEngine(
 
         val steps = mutableListOf<AgentTraceStep>()
         val messagesArr = JSONArray()
-        history.takeLast(6).forEach { m ->
+        history.takeLast(HISTORY_WINDOW).forEach { m ->
             if (m.role == "user" || m.role == "assistant") {
                 messagesArr.put(
                     JSONObject()
                         .put("role", m.role)
-                        .put("content", m.text)
+                        .put("content", m.text.take(HISTORY_CHAR_LIMIT))
                 )
             }
         }
@@ -738,14 +938,16 @@ class RingAgentEngine(
         val baseUrl = ctx.config.anthropicApiBaseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com" }
         val messagesUrl = if (baseUrl.endsWith("/v1/messages")) baseUrl else "$baseUrl/v1/messages"
         val useCliHeaders = ctx.config.claudeCliHeadersEnabled
+        val maxSteps = ctx.config.maxAgentSteps.coerceIn(4, 32)
 
-        for (stepIdx in 0 until MAX_AGENT_STEPS) {
+        for (stepIdx in 0 until maxSteps) {
             currentCoroutineContext().ensureActive()
 
             fun buildPayloadJson(forOAuth: Boolean): JSONObject {
                 return JSONObject()
                     .put("model", modelId)
-                    .put("max_tokens", 4096)
+                    .put("max_tokens", 8192)
+                    .put("stream", true)
                     .put("tools", toolsArr)
                     .put("messages", messagesArr)
                     .apply {
@@ -776,6 +978,7 @@ class RingAgentEngine(
                     .url(messagesUrl)
                     .header("anthropic-version", "2023-06-01")
                     .header("content-type", "application/json")
+                    .header("Accept", "text/event-stream, application/json")
                 if (!bearerToken.isNullOrBlank()) {
                     builder.header("Authorization", "Bearer $bearerToken")
                     if (useCliHeaders) {
@@ -791,53 +994,66 @@ class RingAgentEngine(
                     .build()
             }
 
-            var (httpCode, respStr) = HttpClients.commandClient.newCall(
-                buildMessagesRequest(if (usingOAuth) activeOAuthToken else null, manualCleanKey)
-            ).execute().use { resp ->
-                resp.code to resp.body?.string().orEmpty()
+            data class ClaudeCallOutcome(
+                val code: Int,
+                val contentBlocks: JSONArray,
+                val streamedText: String,
+                val errorBody: String
+            )
+
+            fun executeClaudeCall(bearerToken: String?, xApiKey: String): ClaudeCallOutcome {
+                val req = buildMessagesRequest(bearerToken, xApiKey)
+                return HttpClients.commandClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@use ClaudeCallOutcome(resp.code, JSONArray(), "", resp.body?.string().orEmpty())
+                    }
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    val body = resp.body ?: return@use ClaudeCallOutcome(resp.code, JSONArray(), "", "")
+                    if (contentType.contains("text/event-stream")) {
+                        val parsed = body.byteStream().bufferedReader(Charsets.UTF_8).use { reader ->
+                            AgentStreamParsers.parseAnthropicSseStream(reader) { deltaFull ->
+                                onTextDelta(deltaFull)
+                            }
+                        }
+                        ClaudeCallOutcome(resp.code, parsed.assistantContentBlocks, parsed.text, "")
+                    } else {
+                        val str = body.string()
+                        val json = JSONObject(str)
+                        val arr = json.optJSONArray("content") ?: JSONArray()
+                        ClaudeCallOutcome(resp.code, arr, "", "")
+                    }
+                }
             }
 
-            if (httpCode == 401 && usingOAuth && !manualIsOAuth) {
+            var outcome = executeClaudeCall(if (usingOAuth) activeOAuthToken else null, manualCleanKey)
+
+            if (outcome.code == 401 && usingOAuth && !manualIsOAuth) {
                 val refreshed = claudeOAuthManager.ensureFreshCredentials(forceRefresh = true)
                 val newAccess = refreshed.getOrNull()?.accessToken
                 if (!newAccess.isNullOrBlank()) {
                     activeOAuthToken = newAccess
-                    val retryResult = HttpClients.commandClient.newCall(
-                        buildMessagesRequest(activeOAuthToken, manualCleanKey)
-                    ).execute().use { resp ->
-                        resp.code to resp.body?.string().orEmpty()
-                    }
-                    httpCode = retryResult.first
-                    respStr = retryResult.second
+                    outcome = executeClaudeCall(activeOAuthToken, manualCleanKey)
                 }
             }
 
-            // If OAuth/CLI-header flow is rejected (401/403) and a standard x-api-key exists in AUTO mode, fall back cleanly.
-            if ((httpCode == 401 || httpCode == 403) &&
+            if ((outcome.code == 401 || outcome.code == 403) &&
                 usingOAuth &&
                 authPref == ClaudeAuthPreference.AUTO &&
                 !manualStandardApiKey.isNullOrBlank()
             ) {
                 usingOAuth = false
                 authUsedLabel = "API Key (OAuth fallback)"
-                val fallbackResult = HttpClients.commandClient.newCall(
-                    buildMessagesRequest(null, manualStandardApiKey)
-                ).execute().use { resp ->
-                    resp.code to resp.body?.string().orEmpty()
-                }
-                httpCode = fallbackResult.first
-                respStr = fallbackResult.second
+                outcome = executeClaudeCall(null, manualStandardApiKey)
             }
 
-            if (httpCode !in 200..299) {
-                val hint = if (usingOAuth && (httpCode == 401 || httpCode == 403)) {
+            if (outcome.code !in 200..299) {
+                val hint = if (usingOAuth && (outcome.code == 401 || outcome.code == 403)) {
                     " (OAuth rejected by endpoint — re-import ~/.claude/.credentials.json, toggle CLI OAuth headers, or set an Anthropic API key fallback)"
                 } else ""
-                throw IllegalStateException("Claude API HTTP $httpCode$hint: ${respStr.take(360)}")
+                throw IllegalStateException("Claude API HTTP ${outcome.code}$hint: ${outcome.errorBody.take(360)}")
             }
-            val respJson = JSONObject(respStr)
 
-            val contentArr = respJson.optJSONArray("content") ?: JSONArray()
+            val contentArr = outcome.contentBlocks
             messagesArr.put(
                 JSONObject()
                     .put("role", "assistant")
@@ -884,12 +1100,36 @@ class RingAgentEngine(
                         if (idx >= 0) steps[idx] = done
                         onStepUpdate(steps.toList())
 
+                        val resultContent: Any = if (!executed.base64Image.isNullOrBlank()) {
+                            val mime = AgentStreamParsers.detectImageMimeType(executed.base64Image)
+                            val cleanData = AgentStreamParsers.stripDataUriPrefix(executed.base64Image)
+                            JSONArray()
+                                .put(
+                                    JSONObject()
+                                        .put("type", "text")
+                                        .put("text", executed.output.take(TOOL_OUTPUT_CHAR_LIMIT))
+                                )
+                                .put(
+                                    JSONObject()
+                                        .put("type", "image")
+                                        .put(
+                                            "source",
+                                            JSONObject()
+                                                .put("type", "base64")
+                                                .put("media_type", mime)
+                                                .put("data", cleanData)
+                                        )
+                                )
+                        } else {
+                            executed.output.take(TOOL_OUTPUT_CHAR_LIMIT)
+                        }
+
                         toolResultsArr.put(
                             JSONObject()
                                 .put("type", "tool_result")
                                 .put("tool_use_id", toolUseId)
                                 .put("is_error", !executed.success)
-                                .put("content", executed.output.take(4000))
+                                .put("content", resultContent)
                         )
                     }
                 }
@@ -897,6 +1137,9 @@ class RingAgentEngine(
 
             if (textParts.isNotEmpty()) {
                 finalReply = textParts.joinToString("\n\n")
+                onTextDelta(finalReply)
+            } else if (outcome.streamedText.isNotBlank()) {
+                finalReply = outcome.streamedText
                 onTextDelta(finalReply)
             }
 
@@ -915,7 +1158,7 @@ class RingAgentEngine(
             finalReply = "Completed ${steps.size} tool step(s)."
             onTextDelta(finalReply)
         }
-        finalReply to "$modelId • $authUsedLabel"
+        finalReply to "$modelId • $authUsedLabel (stream)"
     }
 
     private suspend fun runNvidiaLoop(
@@ -942,12 +1185,12 @@ class RingAgentEngine(
                     .put("role", "system")
                     .put("content", buildSystemPrompt(ctx))
             )
-            history.takeLast(6).forEach { m ->
+            history.takeLast(HISTORY_WINDOW).forEach { m ->
                 if (m.role == "user" || m.role == "assistant") {
                     put(
                         JSONObject()
                             .put("role", m.role)
-                            .put("content", m.text)
+                            .put("content", m.text.take(HISTORY_CHAR_LIMIT))
                     )
                 }
             }
@@ -960,16 +1203,40 @@ class RingAgentEngine(
 
         val openAiTools = buildOpenAiToolsSchema()
         var toolsSupported = true
+        var visionSupported = true
         var finalReply = ""
+        val maxSteps = ctx.config.maxAgentSteps.coerceIn(4, 32)
 
-        for (stepIdx in 0 until MAX_AGENT_STEPS) {
+        fun stripImageMessages(arr: JSONArray): JSONArray {
+            val cleaned = JSONArray()
+            for (i in 0 until arr.length()) {
+                val msg = arr.optJSONObject(i) ?: continue
+                val content = msg.opt("content")
+                if (content is JSONArray) {
+                    val textOnly = buildString {
+                        for (j in 0 until content.length()) {
+                            val part = content.optJSONObject(j) ?: continue
+                            if (part.optString("type") == "text") appendLine(part.optString("text"))
+                            else if (part.optString("type") == "image_url") appendLine("[Image omitted: model rejected image input]")
+                        }
+                    }.trim()
+                    cleaned.put(JSONObject(msg.toString()).put("content", textOnly))
+                } else {
+                    cleaned.put(msg)
+                }
+            }
+            return cleaned
+        }
+
+        for (stepIdx in 0 until maxSteps) {
             currentCoroutineContext().ensureActive()
 
             val bodyJson = JSONObject()
                 .put("model", activeModel)
-                .put("messages", messagesArr)
+                .put("messages", if (visionSupported) messagesArr else stripImageMessages(messagesArr))
                 .put("temperature", 0.2)
-                .put("max_tokens", 4096)
+                .put("max_tokens", 8192)
+                .put("stream", true)
 
             if (toolsSupported) {
                 bodyJson.put("tools", openAiTools)
@@ -980,33 +1247,64 @@ class RingAgentEngine(
                 .url("https://integrate.api.nvidia.com/v1/chat/completions")
                 .header("Authorization", "Bearer $apiKey")
                 .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
+                .header("Accept", "text/event-stream, application/json")
                 .post(bodyJson.toString().toRequestBody(jsonMediaType))
                 .build()
 
-            val (httpCode, rawResp) = HttpClients.commandClient.newCall(req).execute().use { resp ->
-                resp.code to (resp.body?.string().orEmpty())
+            data class NvidiaCallOutcome(
+                val code: Int,
+                val choiceMsg: JSONObject?,
+                val text: String,
+                val toolCalls: JSONArray?,
+                val errorBody: String
+            )
+
+            val outcome = HttpClients.commandClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@use NvidiaCallOutcome(resp.code, null, "", null, resp.body?.string().orEmpty())
+                }
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val body = resp.body ?: return@use NvidiaCallOutcome(resp.code, null, "", null, "")
+                if (contentType.contains("text/event-stream")) {
+                    val parsed = body.byteStream().bufferedReader(Charsets.UTF_8).use { reader ->
+                        AgentStreamParsers.parseOpenAiSseStream(reader) { deltaFull ->
+                            onTextDelta(deltaFull)
+                        }
+                    }
+                    NvidiaCallOutcome(resp.code, parsed.assistantMessage, parsed.text, parsed.toolCalls, "")
+                } else {
+                    val rawResp = body.string()
+                    val respJson = JSONObject(rawResp)
+                    val choiceMsg = respJson.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?: throw IllegalStateException("NVIDIA NIM returned empty choices")
+                    val content = choiceMsg.optString("content", "").takeIf { it != "null" }.orEmpty()
+                    val tools = choiceMsg.optJSONArray("tool_calls")
+                    NvidiaCallOutcome(resp.code, choiceMsg, content, tools, "")
+                }
             }
 
-            if (httpCode !in 200..299) {
-                // Some NVIDIA NIM reasoning/chat models reject `tools` — retry once without tools.
-                if (toolsSupported && (httpCode == 400 || httpCode == 422) &&
-                    (rawResp.contains("tool", ignoreCase = true) || rawResp.contains("function", ignoreCase = true))
+            if (outcome.code !in 200..299) {
+                val errLower = outcome.errorBody.lowercase()
+                if (visionSupported && (outcome.code == 400 || outcome.code == 422) &&
+                    ("image" in errLower || "vision" in errLower || "multimodal" in errLower || "content" in errLower)
+                ) {
+                    visionSupported = false
+                    continue
+                }
+                if (toolsSupported && (outcome.code == 400 || outcome.code == 422) &&
+                    ("tool" in errLower || "function" in errLower)
                 ) {
                     toolsSupported = false
                     continue
                 }
-                throw IllegalStateException("NVIDIA NIM HTTP $httpCode: ${rawResp.take(400)}")
+                throw IllegalStateException("NVIDIA NIM HTTP ${outcome.code}: ${outcome.errorBody.take(400)}")
             }
 
-            val respJson = JSONObject(rawResp)
-            val choiceMsg = respJson.optJSONArray("choices")
-                ?.optJSONObject(0)
-                ?.optJSONObject("message")
-                ?: throw IllegalStateException("NVIDIA NIM returned empty choices")
-
-            val assistantContent = choiceMsg.optString("content", "").takeIf { it != "null" }.orEmpty()
-            val toolCalls = choiceMsg.optJSONArray("tool_calls")
+            val choiceMsg = outcome.choiceMsg ?: throw IllegalStateException("NVIDIA NIM returned empty message")
+            val assistantContent = outcome.text
+            val toolCalls = outcome.toolCalls
 
             messagesArr.put(choiceMsg)
 
@@ -1018,6 +1316,8 @@ class RingAgentEngine(
             if (toolCalls == null || toolCalls.length() == 0) {
                 break
             }
+
+            val pendingImages = mutableListOf<Pair<String, String>>()
 
             for (i in 0 until toolCalls.length()) {
                 currentCoroutineContext().ensureActive()
@@ -1055,7 +1355,33 @@ class RingAgentEngine(
                     JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", tcId)
-                        .put("content", executed.output.take(4000))
+                        .put("content", executed.output.take(TOOL_OUTPUT_CHAR_LIMIT))
+                )
+                if (!executed.base64Image.isNullOrBlank() && visionSupported) {
+                    pendingImages.add(toolName to executed.base64Image)
+                }
+            }
+
+            if (pendingImages.isNotEmpty() && visionSupported) {
+                val multimodalContent = JSONArray()
+                pendingImages.forEach { (toolName, b64) ->
+                    val mime = AgentStreamParsers.detectImageMimeType(b64)
+                    val cleanData = AgentStreamParsers.stripDataUriPrefix(b64)
+                    multimodalContent.put(
+                        JSONObject()
+                            .put("type", "text")
+                            .put("text", "Screenshot/image returned by tool `$toolName`:")
+                    )
+                    multimodalContent.put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", JSONObject().put("url", "data:$mime;base64,$cleanData"))
+                    )
+                }
+                messagesArr.put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("content", multimodalContent)
                 )
             }
         }
@@ -1064,7 +1390,7 @@ class RingAgentEngine(
             finalReply = "Completed ${steps.size} tool step(s) on $activeModel."
             onTextDelta(finalReply)
         }
-        finalReply to activeModel
+        finalReply to "$activeModel (stream)"
     }
 
     private data class ToolExecOutcome(

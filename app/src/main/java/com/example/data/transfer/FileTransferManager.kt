@@ -17,7 +17,9 @@ import com.example.data.model.ResolvedRoute
 import com.example.data.model.RingConfig
 import com.example.data.model.TransferStatus
 import com.example.data.model.TransferTask
+import com.example.data.model.TransferTaskEntity
 import com.example.data.network.HttpClients
+import com.example.data.store.TransferTaskDao
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,26 +47,59 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 
 class FileTransferManager(
     private val context: Context,
-    private val repository: RingRepository
+    private val repository: RingRepository,
+    private val transferDao: TransferTaskDao? = null
 ) {
     private val chunkSize = 512 * 1024 // 512 KiB chunks as specified
     private val transferScope = CoroutineScope(Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val lastDbPersistMs = ConcurrentHashMap<String, Long>()
+    private val lastNotifUpdateMs = AtomicInteger(0)
 
     private val _transfers = MutableStateFlow<List<TransferTask>>(emptyList())
     val transfers: StateFlow<List<TransferTask>> = _transfers.asStateFlow()
 
+    init {
+        transferScope.launch {
+            runCatching { cleanupStaleStageFiles() }
+            transferDao?.let { dao ->
+                runCatching {
+                    dao.markInterruptedRunningAsFailed()
+                    val restored = dao.getAllSnapshot().map { it.toDomain() }
+                    if (restored.isNotEmpty()) {
+                        val existingIds = _transfers.value.mapTo(HashSet()) { it.id }
+                        _transfers.value = _transfers.value + restored.filter { it.id !in existingIds }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cleanupStaleStageFiles() {
+        val activeIds = activeJobs.keys.toSet()
+        context.cacheDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("saf_stage_") && activeIds.none { id -> f.name.startsWith("saf_stage_${id}_") }) {
+                f.delete()
+            }
+        }
+    }
+
     fun cancelTransfer(id: String) {
         activeJobs.remove(id)?.cancel()
-        updateTask(id) { it.copy(status = TransferStatus.CANCELLED, message = "Cancelled") }
+        updateTask(id, forcePersist = true) { it.copy(status = TransferStatus.CANCELLED, message = "Cancelled") }
+        syncForegroundService(force = true)
     }
 
     fun clearFinishedTransfers() {
         _transfers.value = _transfers.value.filter { it.status == TransferStatus.RUNNING }
+        transferDao?.let { dao ->
+            transferScope.launch { runCatching { dao.deleteFinished() } }
+        }
     }
 
     fun retryTransfer(
@@ -113,10 +148,52 @@ class FileTransferManager(
 
     private fun addTask(task: TransferTask) {
         _transfers.value = listOf(task) + _transfers.value
+        persistTask(task, force = true)
+        syncForegroundService(force = true)
     }
 
-    private fun updateTask(id: String, transform: (TransferTask) -> TransferTask) {
-        _transfers.value = _transfers.value.map { if (it.id == id) transform(it) else it }
+    private fun updateTask(id: String, forcePersist: Boolean = false, transform: (TransferTask) -> TransferTask) {
+        var updated: TransferTask? = null
+        _transfers.value = _transfers.value.map {
+            if (it.id == id) {
+                transform(it).also { next -> updated = next }
+            } else it
+        }
+        updated?.let { task ->
+            val terminal = task.status != TransferStatus.RUNNING
+            persistTask(task, force = forcePersist || terminal)
+            syncForegroundService(force = terminal)
+        }
+    }
+
+    private fun persistTask(task: TransferTask, force: Boolean) {
+        val dao = transferDao ?: return
+        val now = SystemClock.elapsedRealtime()
+        val last = lastDbPersistMs[task.id] ?: 0L
+        if (!force && now - last < 500L) return
+        lastDbPersistMs[task.id] = now
+        if (task.status != TransferStatus.RUNNING) {
+            lastDbPersistMs.remove(task.id)
+        }
+        transferScope.launch {
+            runCatching { dao.upsert(TransferTaskEntity.fromDomain(task)) }
+        }
+    }
+
+    private fun syncForegroundService(force: Boolean) {
+        val running = _transfers.value.filter { it.status == TransferStatus.RUNNING }
+        val nowSec = (SystemClock.elapsedRealtime() / 1000L).toInt()
+        val prevSec = lastNotifUpdateMs.get()
+        if (!force && running.isNotEmpty() && nowSec == prevSec) return
+        lastNotifUpdateMs.set(nowSec)
+        val summary = if (running.size == 1) {
+            val t = running[0]
+            val pct = if (t.totalBytes > 0) " (${(t.progress * 100).toInt()}%)" else ""
+            "${t.fileName}$pct • ${t.routeUsed}"
+        } else {
+            "${running.size} transfers active"
+        }
+        TransferForegroundService.update(context, running.size, summary)
     }
 
     // ─── Directory Listing ───────────────────────────────────────────────────
@@ -287,24 +364,74 @@ class FileTransferManager(
         runCatching {
             when (entry.node) {
                 NodeId.S23 -> {
-                    if (entry.isSaf) {
-                        context.contentResolver.openInputStream(Uri.parse(entry.fullPath))?.bufferedReader()?.use { it.readText() }
+                    val stream: InputStream = if (entry.isSaf) {
+                        context.contentResolver.openInputStream(Uri.parse(entry.fullPath))
                             ?: throw IllegalStateException("Cannot open SAF URI")
                     } else {
-                        File(entry.fullPath).readText()
+                        val file = File(entry.fullPath)
+                        if (!file.exists()) throw IllegalStateException("File not found: ${entry.fullPath}")
+                        FileInputStream(file)
                     }
+                    val totalSize = if (!entry.isSaf) File(entry.fullPath).length() else entry.sizeBytes
+                    val bytes = stream.use { readBoundedBytes(it, MAX_TEXT_READ_BYTES + 1) }
+                    inspectTextBytes(bytes, totalSize)
                 }
                 NodeId.PC -> {
-                    val res = repository.runPcShell(config, activePc, activeA8, "cat ${shellQuote(entry.fullPath)}")
+                    val cmd = buildBoundedReadShellCmd(entry.fullPath, MAX_TEXT_READ_BYTES)
+                    val res = repository.runPcShell(config, activePc, activeA8, cmd)
                     if (!res.success) throw IllegalStateException(res.output)
-                    res.output
+                    formatRemoteBoundedRead(res.output, entry.fullPath, MAX_TEXT_READ_BYTES)
                 }
                 NodeId.A8 -> {
-                    val res = repository.runA8Shell(config, activeA8, activePc, "cat ${shellQuote(entry.fullPath)}")
+                    val cmd = buildBoundedReadShellCmd(entry.fullPath, MAX_TEXT_READ_BYTES)
+                    val res = repository.runA8Shell(config, activeA8, activePc, cmd)
                     if (!res.success) throw IllegalStateException(res.output)
-                    res.output
+                    formatRemoteBoundedRead(res.output, entry.fullPath, MAX_TEXT_READ_BYTES)
                 }
             }
+        }
+    }
+
+    private fun readBoundedBytes(input: InputStream, limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var remaining = limit
+        while (remaining > 0) {
+            val read = input.read(buf, 0, minOf(buf.size, remaining))
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            remaining -= read
+        }
+        return out.toByteArray()
+    }
+
+    private fun buildBoundedReadShellCmd(path: String, maxBytes: Int): String {
+        val q = shellQuote(path)
+        return """
+            if [ ! -f $q ]; then echo "__NOT_FILE__"; exit 1; fi
+            SZ=$(wc -c < $q 2>/dev/null | tr -d ' ')
+            echo "__RING_SIZE__:${'$'}SZ"
+            NULS=$(head -c 4096 $q | tr -dc '\000' | wc -c | tr -d ' ')
+            if [ "${'$'}NULS" -gt 0 ] 2>/dev/null; then
+                echo "__RING_BINARY__"
+                exit 0
+            fi
+            head -c $maxBytes $q
+        """.trimIndent()
+    }
+
+    private fun formatRemoteBoundedRead(raw: String, path: String, maxBytes: Int): String {
+        if (raw.contains("__NOT_FILE__")) throw IllegalStateException("Not a regular file: $path")
+        val sizeLine = raw.lineSequence().firstOrNull { it.startsWith("__RING_SIZE__:") }
+        val totalSize = sizeLine?.substringAfter(":")?.trim()?.toLongOrNull() ?: 0L
+        val body = if (sizeLine != null) raw.substringAfter('\n', "") else raw
+        if (body.trimStart().startsWith("__RING_BINARY__")) {
+            throw IllegalStateException("Binary file detected (${totalSize}B). Download or Share it instead of opening as text.")
+        }
+        return if (totalSize > maxBytes) {
+            body + "\n\n[Truncated preview: showing first ${maxBytes / 1024} KiB of ${totalSize / 1024} KiB. Download to view full file.]"
+        } else {
+            body
         }
     }
 
@@ -561,9 +688,14 @@ class FileTransferManager(
                         if (isSafDest && onComplete == null) null else dest
                     }
                     source.node == NodeId.S23 && targetNode == NodeId.PC -> {
-                        val uploadedViaBridge = if (source.sizeBytes > 0) {
-                            trySendViaPcBridge(id, { openS23Input(source) }, source.sizeBytes, targetPath, config, activePc)
-                        } else false
+                        val uploadedViaBridge = trySendViaPcBridge(
+                            taskId = id,
+                            openStream = { openS23Input(source) },
+                            totalBytes = source.sizeBytes,
+                            remotePath = targetPath,
+                            config = config,
+                            activePc = activePc
+                        )
                         if (!uploadedViaBridge) {
                             val stream = openS23Input(source)
                             stream.use { sendStreamToPc(id, it, source.sizeBytes, targetPath, config, activePc, activeA8) }
@@ -659,7 +791,7 @@ class FileTransferManager(
         )
         val job = transferScope.launch {
             try {
-                if (targetNode == NodeId.PC && size > 0) {
+                if (targetNode == NodeId.PC) {
                     val bridgeOk = trySendViaPcBridge(
                         taskId = id,
                         openStream = {
@@ -969,28 +1101,48 @@ class FileTransferManager(
             if (!healthy) continue
 
             val ok = runCatching {
-                val startMs = SystemClock.elapsedRealtime()
+                val writeAttempt = AtomicInteger(0)
                 val body = object : RequestBody() {
                     override fun contentType() = "application/octet-stream".toMediaType()
                     override fun contentLength(): Long = if (totalBytes > 0) totalBytes else -1L
                     override fun writeTo(sink: BufferedSink) {
+                        val attempt = writeAttempt.incrementAndGet()
+                        val attemptStartMs = SystemClock.elapsedRealtime()
+                        var lastUiUpdateMs = 0L
+                        var sent = 0L
                         openStream().use { input ->
                             val buf = ByteArray(64 * 1024)
-                            var sent = 0L
                             var read: Int
                             while (input.read(buf).also { read = it } != -1) {
+                                if (activeJobs[taskId]?.isActive == false) {
+                                    throw CancellationException("Transfer cancelled")
+                                }
                                 sink.write(buf, 0, read)
                                 sent += read
-                                val elapsedSec = ((SystemClock.elapsedRealtime() - startMs) / 1000.0).coerceAtLeast(0.05)
-                                updateTask(taskId) {
-                                    it.copy(
-                                        transferredBytes = sent,
-                                        totalBytes = totalBytes.coerceAtLeast(sent),
-                                        speedMBps = (sent / (1024.0 * 1024.0)) / elapsedSec,
-                                        routeUsed = "PC Bridge HTTP (${r.kind.label})"
-                                    )
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastUiUpdateMs >= 150L || (totalBytes > 0 && sent >= totalBytes)) {
+                                    lastUiUpdateMs = now
+                                    val elapsedSec = ((now - attemptStartMs) / 1000.0).coerceAtLeast(0.05)
+                                    val retryNote = if (attempt > 1) " • retry #$attempt" else ""
+                                    updateTask(taskId) {
+                                        it.copy(
+                                            transferredBytes = sent,
+                                            totalBytes = totalBytes.coerceAtLeast(sent),
+                                            speedMBps = (sent / (1024.0 * 1024.0)) / elapsedSec,
+                                            routeUsed = "PC Bridge HTTP (${r.kind.label})$retryNote"
+                                        )
+                                    }
                                 }
                             }
+                        }
+                        val elapsedSec = ((SystemClock.elapsedRealtime() - attemptStartMs) / 1000.0).coerceAtLeast(0.05)
+                        updateTask(taskId) {
+                            it.copy(
+                                transferredBytes = sent,
+                                totalBytes = totalBytes.coerceAtLeast(sent),
+                                speedMBps = (sent / (1024.0 * 1024.0)) / elapsedSec,
+                                routeUsed = "PC Bridge HTTP (${r.kind.label})"
+                            )
                         }
                     }
                 }
@@ -1283,6 +1435,32 @@ class FileTransferManager(
 
     companion object {
         const val APP_DOWNLOADS_ALIAS = "app://downloads"
+        const val MAX_TEXT_READ_BYTES = 1_048_576 // 1 MiB safe text viewer cap
+
         fun shellQuote(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+
+        internal fun inspectTextBytes(
+            bytes: ByteArray,
+            reportedTotalSize: Long = bytes.size.toLong(),
+            maxBytes: Int = MAX_TEXT_READ_BYTES
+        ): String {
+            val sampleLen = minOf(bytes.size, 8192)
+            for (i in 0 until sampleLen) {
+                if (bytes[i] == 0.toByte()) {
+                    throw IllegalStateException(
+                        "Binary file detected (${maxOf(reportedTotalSize, bytes.size.toLong())}B). Open externally or share instead."
+                    )
+                }
+            }
+            val truncated = bytes.size > maxBytes || reportedTotalSize > maxBytes
+            val textBytes = if (bytes.size > maxBytes) bytes.copyOf(maxBytes) else bytes
+            val decoded = String(textBytes, Charsets.UTF_8)
+            return if (truncated) {
+                val totalLabel = maxOf(reportedTotalSize, bytes.size.toLong()) / 1024L
+                "$decoded\n\n[Truncated preview: showing first ${maxBytes / 1024} KiB of ~${totalLabel} KiB. Download to view full file.]"
+            } else {
+                decoded
+            }
+        }
     }
 }

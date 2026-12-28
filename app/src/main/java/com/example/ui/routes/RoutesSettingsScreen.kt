@@ -72,6 +72,7 @@ import com.example.data.model.ClaudeOAuthStatus
 import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.data.model.NodeId
 import com.example.data.model.RingConfig
+import com.example.data.model.SUPPORTED_GEMINI_MODELS
 import com.example.data.model.ServerKind
 import com.example.data.model.TransportRoute
 import com.example.ui.components.RingPanel
@@ -150,7 +151,22 @@ fun RoutesSettingsScreen(
     var pcHubPort by remember(config.pcTunnelHubPort) { mutableStateOf(config.pcTunnelHubPort.toString()) }
     var pcOmarchyPort by remember(config.pcOmarchyPort) { mutableStateOf(config.pcOmarchyPort.toString()) }
     var pcPtyPort by remember(config.pcWebPtyPort) { mutableStateOf(config.pcWebPtyPort.toString()) }
+    var pcBridgePort by remember(config.pcBridgePort) { mutableStateOf(config.pcBridgePort.toString()) }
     var a8McpPort by remember(config.a8McpPort) { mutableStateOf(config.a8McpPort.toString()) }
+    var hubOverride by remember(config.pcTunnelHubUrlOverride) { mutableStateOf(config.pcTunnelHubUrlOverride) }
+    var omarchyOverride by remember(config.pcOmarchyMcpUrlOverride) { mutableStateOf(config.pcOmarchyMcpUrlOverride) }
+    var ptyOverride by remember(config.pcWebPtyUrlOverride) { mutableStateOf(config.pcWebPtyUrlOverride) }
+    var bridgeOverride by remember(config.pcBridgeUrlOverride) { mutableStateOf(config.pcBridgeUrlOverride) }
+    var a8Override by remember(config.a8McpUrlOverride) { mutableStateOf(config.a8McpUrlOverride) }
+    var showOverrides by remember {
+        mutableStateOf(
+            config.pcTunnelHubUrlOverride.isNotBlank() ||
+                config.pcOmarchyMcpUrlOverride.isNotBlank() ||
+                config.pcWebPtyUrlOverride.isNotBlank() ||
+                config.pcBridgeUrlOverride.isNotBlank() ||
+                config.a8McpUrlOverride.isNotBlank()
+        )
+    }
     var dlS23 by remember(config.defaultS23DownloadDir) { mutableStateOf(config.defaultS23DownloadDir) }
     var dlPc by remember(config.defaultPcDownloadDir) { mutableStateOf(config.defaultPcDownloadDir) }
     var dlA8 by remember(config.defaultA8DownloadDir) { mutableStateOf(config.defaultA8DownloadDir) }
@@ -205,6 +221,72 @@ fun RoutesSettingsScreen(
                             },
                             label = { Text(backend.label, style = MaterialTheme.typography.labelSmall) },
                             modifier = Modifier.testTag("settings_backend_${backend.name.lowercase()}")
+                        )
+                    }
+                }
+                Text(
+                    "Gemini Primary Model (${config.geminiPrimaryModel})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SUPPORTED_GEMINI_MODELS.forEach { modelId ->
+                        FilterChip(
+                            selected = config.geminiPrimaryModel == modelId,
+                            onClick = { onUpdateConfig { it.copy(geminiPrimaryModel = modelId) } },
+                            label = {
+                                Text(modelId, style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont))
+                            },
+                            modifier = Modifier.testTag("settings_gemini_primary_$modelId")
+                        )
+                    }
+                }
+                Text(
+                    "Gemini Fallback Model (${config.geminiFallbackModel})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SUPPORTED_GEMINI_MODELS.forEach { modelId ->
+                        FilterChip(
+                            selected = config.geminiFallbackModel == modelId,
+                            onClick = { onUpdateConfig { it.copy(geminiFallbackModel = modelId) } },
+                            label = {
+                                Text(modelId, style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont))
+                            },
+                            modifier = Modifier.testTag("settings_gemini_fallback_$modelId")
+                        )
+                    }
+                }
+                Text(
+                    "Max Agent Steps (${config.maxAgentSteps})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(8, 12, 16, 24).forEach { stepsCount ->
+                        FilterChip(
+                            selected = config.maxAgentSteps == stepsCount,
+                            onClick = { onUpdateConfig { it.copy(maxAgentSteps = stepsCount) } },
+                            label = {
+                                Text("$stepsCount steps", style = MaterialTheme.typography.labelSmall)
+                            },
+                            modifier = Modifier.testTag("settings_max_steps_$stepsCount")
                         )
                     }
                 }
@@ -701,14 +783,28 @@ fun RoutesSettingsScreen(
                         singleLine = true
                     )
                 }
-                OutlinedTextField(
-                    value = a8McpPort,
-                    onValueChange = { a8McpPort = it },
-                    label = { Text("A8 MCP Port") },
-                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pcBridgePort,
+                        onValueChange = { pcBridgePort = it },
+                        label = { Text("PC Bridge Port") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_pc_bridge_port_input"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = a8McpPort,
+                        onValueChange = { a8McpPort = it },
+                        label = { Text("A8 MCP Port") },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_a8_mcp_port_input"),
+                        singleLine = true
+                    )
+                }
                 OutlinedTextField(
                     value = dlS23,
                     onValueChange = { dlS23 = it },
@@ -734,6 +830,69 @@ fun RoutesSettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
+                SettingSwitchRow(
+                    title = "Split-Host HTTPS / ngrok Overrides",
+                    subtitle = "Optional per-service URLs when PC/A8 services use separate tunnels instead of one reverse proxy",
+                    checked = showOverrides,
+                    onCheckedChange = { showOverrides = it }
+                )
+                if (showOverrides) {
+                    OutlinedTextField(
+                        value = hubOverride,
+                        onValueChange = { hubOverride = it },
+                        label = { Text("PC Tunnel-Hub URL Override") },
+                        placeholder = { Text("https://hub.example.dev/mcp") },
+                        textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_override_tunnel_hub"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = omarchyOverride,
+                        onValueChange = { omarchyOverride = it },
+                        label = { Text("PC Omarchy MCP URL Override") },
+                        placeholder = { Text("https://omarchy.example.dev/mcp") },
+                        textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_override_omarchy"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = ptyOverride,
+                        onValueChange = { ptyOverride = it },
+                        label = { Text("PC Web PTY URL Override") },
+                        placeholder = { Text("https://pty.example.dev/") },
+                        textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_override_web_pty"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = bridgeOverride,
+                        onValueChange = { bridgeOverride = it },
+                        label = { Text("PC Bridge URL Override") },
+                        placeholder = { Text("https://bridge.example.dev/") },
+                        textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_override_pc_bridge"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = a8Override,
+                        onValueChange = { a8Override = it },
+                        label = { Text("A8 MCP URL Override") },
+                        placeholder = { Text("https://a8.example.dev/mcp") },
+                        textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_override_a8_mcp"),
+                        singleLine = true
+                    )
+                }
                 Button(
                     onClick = {
                         onUpdateConfig {
@@ -743,7 +902,13 @@ fun RoutesSettingsScreen(
                                 pcTunnelHubPort = pcHubPort.toIntOrNull() ?: 8766,
                                 pcOmarchyPort = pcOmarchyPort.toIntOrNull() ?: 8765,
                                 pcWebPtyPort = pcPtyPort.toIntOrNull() ?: 7681,
+                                pcBridgePort = pcBridgePort.toIntOrNull() ?: 8799,
                                 a8McpPort = a8McpPort.toIntOrNull() ?: 7682,
+                                pcTunnelHubUrlOverride = hubOverride.trim(),
+                                pcOmarchyMcpUrlOverride = omarchyOverride.trim(),
+                                pcWebPtyUrlOverride = ptyOverride.trim(),
+                                pcBridgeUrlOverride = bridgeOverride.trim(),
+                                a8McpUrlOverride = a8Override.trim(),
                                 defaultS23DownloadDir = dlS23.trim(),
                                 defaultPcDownloadDir = dlPc.trim(),
                                 defaultA8DownloadDir = dlA8.trim()
@@ -752,7 +917,7 @@ fun RoutesSettingsScreen(
                     },
                     modifier = Modifier.fillMaxWidth().testTag("save_ports_button")
                 ) {
-                    Text("Save Ports & Folders")
+                    Text("Save Ports, Overrides & Folders")
                 }
             }
         }

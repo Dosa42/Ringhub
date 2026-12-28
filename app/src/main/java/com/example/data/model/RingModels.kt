@@ -101,12 +101,17 @@ data class RingConfig(
     val pcWebPtyPort: Int = 7681,
     val pcBridgePort: Int = 8799,
     val pcRoutes: List<TransportRoute> = defaultPcRoutes(),
+    val pcTunnelHubUrlOverride: String = "",
+    val pcOmarchyMcpUrlOverride: String = "",
+    val pcWebPtyUrlOverride: String = "",
+    val pcBridgeUrlOverride: String = "",
     val a8TailscaleIp: String = "100.119.161.87",
     val a8LanIp: String = "192.168.1.49",
     val a8UsbIp: String = "192.168.77.2",
     val a8NgrokUrl: String = "https://hexagon-caddie-scarf.ngrok-free.dev",
     val a8McpPort: Int = 7682,
     val a8Routes: List<TransportRoute> = defaultA8Routes(),
+    val a8McpUrlOverride: String = "",
     val pinnedPcRouteId: String? = null, // null = Auto Failover; "PIVOT" = force via A8
     val pinnedA8RouteId: String? = null, // null = Auto Failover; "PIVOT" = force via PC
     val enablePivotBackup: Boolean = true,
@@ -123,6 +128,9 @@ data class RingConfig(
     val useDarkTheme: Boolean = true,
     val confirmRebootActions: Boolean = true,
     val preferredAgentBackend: AgentBackend = AgentBackend.GEMINI,
+    val geminiPrimaryModel: String = DEFAULT_GEMINI_PRIMARY_MODEL,
+    val geminiFallbackModel: String = DEFAULT_GEMINI_FALLBACK_MODEL,
+    val maxAgentSteps: Int = DEFAULT_MAX_AGENT_STEPS,
     val claudeWorkDir: String = "/home/dosa",
     val nvidiaModelId: String = DEFAULT_NVIDIA_MODEL,
     val claudeApiModelId: String = DEFAULT_CLAUDE_API_MODEL,
@@ -145,12 +153,17 @@ data class RingConfig(
         obj.put("pcWebPtyPort", pcWebPtyPort)
         obj.put("pcBridgePort", pcBridgePort)
         obj.put("pcRoutes", JSONArray().apply { pcRoutes.forEach { put(it.toJson()) } })
+        obj.put("pcTunnelHubUrlOverride", pcTunnelHubUrlOverride)
+        obj.put("pcOmarchyMcpUrlOverride", pcOmarchyMcpUrlOverride)
+        obj.put("pcWebPtyUrlOverride", pcWebPtyUrlOverride)
+        obj.put("pcBridgeUrlOverride", pcBridgeUrlOverride)
         obj.put("a8TailscaleIp", a8TailscaleIp)
         obj.put("a8LanIp", a8LanIp)
         obj.put("a8UsbIp", a8UsbIp)
         obj.put("a8NgrokUrl", a8NgrokUrl)
         obj.put("a8McpPort", a8McpPort)
         obj.put("a8Routes", JSONArray().apply { a8Routes.forEach { put(it.toJson()) } })
+        obj.put("a8McpUrlOverride", a8McpUrlOverride)
         if (pinnedPcRouteId != null) obj.put("pinnedPcRouteId", pinnedPcRouteId)
         if (pinnedA8RouteId != null) obj.put("pinnedA8RouteId", pinnedA8RouteId)
         obj.put("enablePivotBackup", enablePivotBackup)
@@ -163,6 +176,9 @@ data class RingConfig(
         obj.put("useDarkTheme", useDarkTheme)
         obj.put("confirmRebootActions", confirmRebootActions)
         obj.put("preferredAgentBackend", preferredAgentBackend.name)
+        obj.put("geminiPrimaryModel", geminiPrimaryModel)
+        obj.put("geminiFallbackModel", geminiFallbackModel)
+        obj.put("maxAgentSteps", maxAgentSteps.coerceIn(4, 32))
         obj.put("claudeWorkDir", claudeWorkDir)
         obj.put("nvidiaModelId", nvidiaModelId)
         obj.put("claudeApiModelId", claudeApiModelId)
@@ -234,12 +250,17 @@ data class RingConfig(
                 pcWebPtyPort = obj.optInt("pcWebPtyPort", 7681),
                 pcBridgePort = obj.optInt("pcBridgePort", 8799),
                 pcRoutes = pcRoutes,
+                pcTunnelHubUrlOverride = obj.optString("pcTunnelHubUrlOverride", "").trim(),
+                pcOmarchyMcpUrlOverride = obj.optString("pcOmarchyMcpUrlOverride", "").trim(),
+                pcWebPtyUrlOverride = obj.optString("pcWebPtyUrlOverride", "").trim(),
+                pcBridgeUrlOverride = obj.optString("pcBridgeUrlOverride", "").trim(),
                 a8TailscaleIp = obj.optString("a8TailscaleIp", "100.119.161.87"),
                 a8LanIp = obj.optString("a8LanIp", "192.168.1.49"),
                 a8UsbIp = obj.optString("a8UsbIp", "192.168.77.2"),
                 a8NgrokUrl = obj.optString("a8NgrokUrl", "https://hexagon-caddie-scarf.ngrok-free.dev"),
                 a8McpPort = obj.optInt("a8McpPort", 7682),
                 a8Routes = a8Routes,
+                a8McpUrlOverride = obj.optString("a8McpUrlOverride", "").trim(),
                 pinnedPcRouteId = obj.optString("pinnedPcRouteId", "").ifBlank { null },
                 pinnedA8RouteId = obj.optString("pinnedA8RouteId", "").ifBlank { null },
                 enablePivotBackup = obj.optBoolean("enablePivotBackup", true),
@@ -254,6 +275,9 @@ data class RingConfig(
                 preferredAgentBackend = runCatching {
                     AgentBackend.valueOf(obj.optString("preferredAgentBackend", AgentBackend.GEMINI.name))
                 }.getOrDefault(AgentBackend.GEMINI),
+                geminiPrimaryModel = obj.optString("geminiPrimaryModel", DEFAULT_GEMINI_PRIMARY_MODEL).ifBlank { DEFAULT_GEMINI_PRIMARY_MODEL },
+                geminiFallbackModel = obj.optString("geminiFallbackModel", DEFAULT_GEMINI_FALLBACK_MODEL).ifBlank { DEFAULT_GEMINI_FALLBACK_MODEL },
+                maxAgentSteps = obj.optInt("maxAgentSteps", DEFAULT_MAX_AGENT_STEPS).coerceIn(4, 32),
                 claudeWorkDir = obj.optString("claudeWorkDir", "/home/dosa"),
                 nvidiaModelId = obj.optString("nvidiaModelId", DEFAULT_NVIDIA_MODEL).ifBlank { DEFAULT_NVIDIA_MODEL },
                 claudeApiModelId = obj.optString("claudeApiModelId", DEFAULT_CLAUDE_API_MODEL).ifBlank { DEFAULT_CLAUDE_API_MODEL },
@@ -430,6 +454,69 @@ data class ShellHistoryEntity(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "transfer_tasks")
+data class TransferTaskEntity(
+    @PrimaryKey val id: String,
+    val fileName: String,
+    val sourceNode: String,
+    val sourcePath: String,
+    val targetNode: String,
+    val targetPath: String,
+    val targetDir: String,
+    val totalBytes: Long,
+    val transferredBytes: Long,
+    val speedMBps: Double,
+    val routeUsed: String,
+    val status: String,
+    val message: String,
+    val startedAtMs: Long,
+    val isSaf: Boolean,
+    val safUriString: String?,
+    val isUriUpload: Boolean
+) {
+    fun toDomain(): TransferTask = TransferTask(
+        id = id,
+        fileName = fileName,
+        sourceNode = runCatching { NodeId.valueOf(sourceNode) }.getOrDefault(NodeId.PC),
+        sourcePath = sourcePath,
+        targetNode = runCatching { NodeId.valueOf(targetNode) }.getOrDefault(NodeId.S23),
+        targetPath = targetPath,
+        targetDir = targetDir,
+        totalBytes = totalBytes,
+        transferredBytes = transferredBytes,
+        speedMBps = speedMBps,
+        routeUsed = routeUsed,
+        status = runCatching { TransferStatus.valueOf(status) }.getOrDefault(TransferStatus.FAILED),
+        message = message,
+        startedAtMs = startedAtMs,
+        isSaf = isSaf,
+        safUriString = safUriString,
+        isUriUpload = isUriUpload
+    )
+
+    companion object {
+        fun fromDomain(task: TransferTask): TransferTaskEntity = TransferTaskEntity(
+            id = task.id,
+            fileName = task.fileName,
+            sourceNode = task.sourceNode.name,
+            sourcePath = task.sourcePath,
+            targetNode = task.targetNode.name,
+            targetPath = task.targetPath,
+            targetDir = task.targetDir,
+            totalBytes = task.totalBytes,
+            transferredBytes = task.transferredBytes,
+            speedMBps = task.speedMBps,
+            routeUsed = task.routeUsed,
+            status = task.status.name,
+            message = task.message,
+            startedAtMs = task.startedAtMs,
+            isSaf = task.isSaf,
+            safUriString = task.safUriString,
+            isUriUpload = task.isUriUpload
+        )
+    }
+}
+
 data class McpToolSchema(
     val name: String,
     val description: String,
@@ -464,6 +551,16 @@ data class ShellOutput(
     val base64Image: String? = null
 )
 
+const val DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-4-hydrogen"
+const val DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+const val DEFAULT_MAX_AGENT_STEPS = 16
+
+val SUPPORTED_GEMINI_MODELS = listOf(
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash"
+)
+
 const val DEFAULT_NVIDIA_MODEL = "nvidia/llama-3.3-nemotron-super-49b-v1.5"
 
 val DEFAULT_NVIDIA_MODELS = listOf(
@@ -491,10 +588,10 @@ enum class ClaudeAuthPreference(val label: String) {
 }
 
 enum class AgentBackend(val label: String, val subtitle: String) {
-    GEMINI("Gemini", "gemini-4-hydrogen • Firebase AI Logic"),
-    NVIDIA("NVIDIA", "NIM Cloud • Runtime / Secrets Key"),
-    CLAUDE_CODE("Claude Code", "omarchy CLI • Claude Sign-In"),
-    CLAUDE_API("Claude API", "Anthropic OAuth / API")
+    GEMINI("Gemini", "Native Function Calling • Firebase AI Logic"),
+    NVIDIA("NVIDIA", "NIM Cloud • Streaming + Vision"),
+    CLAUDE_CODE("Claude Code", "omarchy CLI • Live Stream"),
+    CLAUDE_API("Claude API", "Anthropic OAuth / API • Streaming")
 }
 
 data class AgentTraceStep(

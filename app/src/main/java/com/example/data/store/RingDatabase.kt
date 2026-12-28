@@ -9,8 +9,11 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.MacroEntity
 import com.example.data.model.ShellHistoryEntity
+import com.example.data.model.TransferTaskEntity
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -46,16 +49,64 @@ interface ShellHistoryDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface TransferTaskDao {
+    @Query("SELECT * FROM transfer_tasks ORDER BY startedAtMs DESC")
+    fun observeAll(): Flow<List<TransferTaskEntity>>
+
+    @Query("SELECT * FROM transfer_tasks ORDER BY startedAtMs DESC")
+    suspend fun getAllSnapshot(): List<TransferTaskEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(task: TransferTaskEntity)
+
+    @Query("DELETE FROM transfer_tasks WHERE status != 'RUNNING'")
+    suspend fun deleteFinished()
+
+    @Query("UPDATE transfer_tasks SET status = 'FAILED', message = :reason WHERE status = 'RUNNING'")
+    suspend fun markInterruptedRunningAsFailed(reason: String = "Interrupted by app restart — tap Retry")
+}
+
 @Database(
-    entities = [MacroEntity::class, ShellHistoryEntity::class],
-    version = 1,
+    entities = [MacroEntity::class, ShellHistoryEntity::class, TransferTaskEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class RingDatabase : RoomDatabase() {
     abstract fun macroDao(): MacroDao
     abstract fun shellHistoryDao(): ShellHistoryDao
+    abstract fun transferTaskDao(): TransferTaskDao
 
     companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `transfer_tasks` (
+                        `id` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `sourceNode` TEXT NOT NULL,
+                        `sourcePath` TEXT NOT NULL,
+                        `targetNode` TEXT NOT NULL,
+                        `targetPath` TEXT NOT NULL,
+                        `targetDir` TEXT NOT NULL,
+                        `totalBytes` INTEGER NOT NULL,
+                        `transferredBytes` INTEGER NOT NULL,
+                        `speedMBps` REAL NOT NULL,
+                        `routeUsed` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `message` TEXT NOT NULL,
+                        `startedAtMs` INTEGER NOT NULL,
+                        `isSaf` INTEGER NOT NULL,
+                        `safUriString` TEXT,
+                        `isUriUpload` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: RingDatabase? = null
 
@@ -65,7 +116,7 @@ abstract class RingDatabase : RoomDatabase() {
                     context.applicationContext,
                     RingDatabase::class.java,
                     "ringhub.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
             }
     }
 }

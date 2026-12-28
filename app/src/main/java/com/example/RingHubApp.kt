@@ -21,7 +21,7 @@ class AppContainer(app: Application) {
     val transportRouter = TransportRouter()
     val mcpClient = McpClient()
     val ringRepository = RingRepository(mcpClient, transportRouter)
-    val transferManager = FileTransferManager(app, ringRepository)
+    val transferManager = FileTransferManager(app, ringRepository, database.transferTaskDao())
     val claudeOAuthManager = ClaudeOAuthManager(configStore, ringRepository)
     val agentEngine = RingAgentEngine(ringRepository, transferManager, claudeOAuthManager)
     val wsPtyClient = WsPtyClient()

@@ -151,7 +151,13 @@ class TransportRouter {
     private suspend fun probePcRoute(route: TransportRoute, config: RingConfig): ProbeResult =
         withContext(Dispatchers.IO) {
             val healthUrl = if (route.isHttpsBase) {
-                "${route.host.trimEnd('/')}/health"
+                val override = config.pcTunnelHubUrlOverride.trim()
+                if (override.isNotEmpty()) {
+                    val base = override.trimEnd('/').removeSuffix("/mcp")
+                    "$base/health"
+                } else {
+                    "${route.host.trimEnd('/')}/health"
+                }
             } else {
                 "http://${route.host}:${config.pcTunnelHubPort}/health"
             }
@@ -198,8 +204,8 @@ class TransportRouter {
         withContext(Dispatchers.IO) {
             val start = SystemClock.elapsedRealtime()
             if (route.isHttpsBase) {
-                val base = route.host.trimEnd('/')
-                val (ok, detail) = probeHttp("$base/mcp", acceptAnyStatusBelow500 = true)
+                val targetUrl = a8McpUrl(route, config)
+                val (ok, detail) = probeHttp(targetUrl, acceptAnyStatusBelow500 = true)
                 return@withContext ProbeResult(
                     routeId = route.id,
                     kind = route.kind,
@@ -286,20 +292,56 @@ class TransportRouter {
         } else enabled
     }
 
-    fun tunnelHubUrl(route: TransportRoute, config: RingConfig): String =
-        route.buildUrl(config.pcTunnelHubPort, "/mcp", "/mcp")
+    private fun normalizeOverrideUrl(override: String, defaultPath: String, ensureTrailingSlash: Boolean = false): String? {
+        val trimmed = override.trim()
+        if (trimmed.isEmpty()) return null
+        val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+        val clean = withScheme.trimEnd('/')
+        return when {
+            ensureTrailingSlash -> "$clean/"
+            defaultPath.isEmpty() || clean.endsWith(defaultPath) -> clean
+            else -> {
+                // If user provided a bare origin (no path beyond host), append defaultPath
+                val afterScheme = clean.substringAfter("://", "")
+                if (!afterScheme.contains('/')) "$clean$defaultPath" else clean
+            }
+        }
+    }
 
-    fun omarchyMcpUrl(route: TransportRoute, config: RingConfig): String =
-        route.buildUrl(config.pcOmarchyPort, "/mcp", "/omarchy/mcp")
+    fun tunnelHubUrl(route: TransportRoute, config: RingConfig): String {
+        if (route.isHttpsBase) {
+            normalizeOverrideUrl(config.pcTunnelHubUrlOverride, "/mcp")?.let { return it }
+        }
+        return route.buildUrl(config.pcTunnelHubPort, "/mcp", "/mcp")
+    }
 
-    fun webPtyUrl(route: TransportRoute, config: RingConfig): String =
-        if (route.isHttpsBase) "${route.host.trimEnd('/')}/pty/"
-        else "http://${route.host}:${config.pcWebPtyPort}/"
+    fun omarchyMcpUrl(route: TransportRoute, config: RingConfig): String {
+        if (route.isHttpsBase) {
+            normalizeOverrideUrl(config.pcOmarchyMcpUrlOverride, "/mcp")?.let { return it }
+        }
+        return route.buildUrl(config.pcOmarchyPort, "/mcp", "/omarchy/mcp")
+    }
 
-    fun pcBridgeUrl(route: TransportRoute, config: RingConfig): String =
-        if (route.isHttpsBase) "${route.host.trimEnd('/')}/bridge/"
-        else "http://${route.host}:${config.pcBridgePort}/"
+    fun webPtyUrl(route: TransportRoute, config: RingConfig): String {
+        if (route.isHttpsBase) {
+            normalizeOverrideUrl(config.pcWebPtyUrlOverride, "", ensureTrailingSlash = true)?.let { return it }
+            return "${route.host.trimEnd('/')}/pty/"
+        }
+        return "http://${route.host}:${config.pcWebPtyPort}/"
+    }
 
-    fun a8McpUrl(route: TransportRoute, config: RingConfig): String =
-        route.buildUrl(config.a8McpPort, "/mcp", "/mcp")
+    fun pcBridgeUrl(route: TransportRoute, config: RingConfig): String {
+        if (route.isHttpsBase) {
+            normalizeOverrideUrl(config.pcBridgeUrlOverride, "", ensureTrailingSlash = true)?.let { return it }
+            return "${route.host.trimEnd('/')}/bridge/"
+        }
+        return "http://${route.host}:${config.pcBridgePort}/"
+    }
+
+    fun a8McpUrl(route: TransportRoute, config: RingConfig): String {
+        if (route.isHttpsBase) {
+            normalizeOverrideUrl(config.a8McpUrlOverride, "/mcp")?.let { return it }
+        }
+        return route.buildUrl(config.a8McpPort, "/mcp", "/mcp")
+    }
 }
