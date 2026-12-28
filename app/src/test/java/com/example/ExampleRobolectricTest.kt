@@ -381,4 +381,49 @@ class ExampleRobolectricTest {
     assertEquals(parsed.accessToken, b64Parsed.accessToken)
     assertEquals(parsed.refreshToken, b64Parsed.refreshToken)
   }
+
+  @Test
+  fun `anthropic models parser sorts newest first, deduplicates, and falls back when empty`() {
+    val livePayload = """
+      {
+        "data": [
+          {"id": "claude-3-5-haiku-20241022", "created_at": "2024-10-22T00:00:00Z"},
+          {"id": "claude-sonnet-4-6", "created_at": "2026-02-17T00:00:00Z"},
+          {"id": "claude-opus-4-6", "created_at": "2026-02-05T00:00:00Z"},
+          {"id": "claude-sonnet-4-6", "created_at": "2026-02-17T00:00:00Z"},
+          {"id": "   ", "created_at": "2027-01-01T00:00:00Z"}
+        ]
+      }
+    """.trimIndent()
+    val parsed = RingAgentEngine.parseAnthropicModelsResponse(livePayload)
+    assertEquals(
+      listOf("claude-sonnet-4-6", "claude-opus-4-6", "claude-3-5-haiku-20241022"),
+      parsed
+    )
+
+    val emptyParsed = RingAgentEngine.parseAnthropicModelsResponse("""{"data":[]}""")
+    assertTrue(emptyParsed.isNotEmpty())
+  }
+
+  @Test
+  fun `claudeOAuth PC sync guards prevent downgrading newer PC tokens and mismatched auto-sync`() {
+    val olderLocal = ClaudeOAuthCredentials(
+      accessToken = "old-access",
+      refreshToken = "old-refresh",
+      expiresAtMs = 1_000_000L
+    )
+    val newerLocal = olderLocal.copy(expiresAtMs = 3_000_000L)
+    val remoteNewer = olderLocal.copy(refreshToken = "remote-other-refresh", expiresAtMs = 2_000_000L)
+    val remoteMatching = olderLocal.copy(refreshToken = "old-refresh", expiresAtMs = 1_000_000L)
+
+    assertFalse(ClaudeOAuthManager.shouldOverwritePcCredentials(olderLocal, remoteExpiresAtMs = 2_000_000L, forceOverwrite = false))
+    assertTrue(ClaudeOAuthManager.shouldOverwritePcCredentials(olderLocal, remoteExpiresAtMs = 2_000_000L, forceOverwrite = true))
+    assertTrue(ClaudeOAuthManager.shouldOverwritePcCredentials(newerLocal, remoteExpiresAtMs = 2_000_000L, forceOverwrite = false))
+    assertTrue(ClaudeOAuthManager.shouldOverwritePcCredentials(olderLocal, remoteExpiresAtMs = 0L, forceOverwrite = false))
+
+    assertFalse(ClaudeOAuthManager.shouldAutoSyncRotatedToken("old-refresh", remoteNewer))
+    assertFalse(ClaudeOAuthManager.shouldAutoSyncRotatedToken("old-refresh", null))
+    assertFalse(ClaudeOAuthManager.shouldAutoSyncRotatedToken("", remoteMatching))
+    assertTrue(ClaudeOAuthManager.shouldAutoSyncRotatedToken("old-refresh", remoteMatching))
+  }
 }

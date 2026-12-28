@@ -28,6 +28,33 @@ class ClaudeOAuthManager(
     private val refreshMutex = Mutex()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    /**
+     * Invoked (outside refreshMutex) whenever S23 rotates a single-use Anthropic refresh token.
+     * Used by RingHubViewModel to sync the rotated token back to omarchy PC if both share the session.
+     */
+    @Volatile
+    var onTokenRotated: (suspend (oldRefreshToken: String, updated: ClaudeOAuthCredentials) -> Unit)? = null
+
+    companion object {
+        internal fun shouldOverwritePcCredentials(
+            localCreds: ClaudeOAuthCredentials,
+            remoteExpiresAtMs: Long,
+            forceOverwrite: Boolean
+        ): Boolean {
+            if (forceOverwrite) return true
+            if (remoteExpiresAtMs <= 0L) return true
+            return localCreds.expiresAtMs >= remoteExpiresAtMs
+        }
+
+        internal fun shouldAutoSyncRotatedToken(
+            oldRefreshToken: String,
+            remoteCreds: ClaudeOAuthCredentials?
+        ): Boolean {
+            if (remoteCreds == null || oldRefreshToken.isBlank()) return false
+            return remoteCreds.refreshToken == oldRefreshToken
+        }
+    }
+
     fun getSecretsFallbackRaw(): String? {
         val raw = BuildConfig.CLAUDE_OAUTH_JSON.trim()
         return if (raw.isBlank() || raw == SECRETS_DEFAULT_PLACEHOLDER) null else raw
@@ -74,7 +101,8 @@ class ClaudeOAuthManager(
 
     suspend fun ensureFreshCredentials(forceRefresh: Boolean = false): Result<ClaudeOAuthCredentials> =
         withContext(Dispatchers.IO) {
-            refreshMutex.withLock {
+            var rotatedPair: Pair<String, ClaudeOAuthCredentials>? = null
+            val result = refreshMutex.withLock {
                 runCatching {
                     val current = seedFromSecretsIfNeeded()
                         ?: throw IllegalStateException("No Claude OAuth credentials configured. Import .credentials.json in Routes & Settings.")
@@ -139,33 +167,92 @@ class ClaudeOAuthManager(
                         source = ClaudeOAuthSource.REFRESHED
                     )
                     configStore.saveClaudeOAuth(updated)
+                    if (newRefresh != current.refreshToken || newAccess != current.accessToken) {
+                        rotatedPair = current.refreshToken to updated
+                    }
                     updated
                 }
             }
+            rotatedPair?.let { (oldRefresh, updated) ->
+                runCatching { onTokenRotated?.invoke(oldRefresh, updated) }
+            }
+            result
         }
 
-    suspend fun pushToPc(ctx: RingContextSnapshot): Result<String> = withContext(Dispatchers.IO) {
+    private suspend fun readRemotePcCredentials(ctx: RingContextSnapshot): ClaudeOAuthCredentials? {
+        val cmd = """
+            if [ -f ~/.claude/.credentials.json ]; then
+                cat ~/.claude/.credentials.json
+            else
+                echo "__NO_CREDS_FILE__"
+            fi
+        """.trimIndent()
+        val out = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
+        if (!out.success || out.output.contains("__NO_CREDS_FILE__")) return null
+        return ClaudeOAuthCredentials.parseFlexible(out.output, ClaudeOAuthSource.PC_SYNC).getOrNull()
+    }
+
+    private suspend fun writeRemotePcCredentialsWithBackup(
+        ctx: RingContextSnapshot,
+        creds: ClaudeOAuthCredentials
+    ): Pair<Boolean, String> {
+        val filePayload = creds.toCredentialsFileJson()
+        val b64 = Base64.encodeToString(filePayload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val cmd = """
+            mkdir -p ~/.claude && chmod 700 ~/.claude
+            if [ -f ~/.claude/.credentials.json ]; then
+                cp -f ~/.claude/.credentials.json ~/.claude/.credentials.json.bak
+                chmod 600 ~/.claude/.credentials.json.bak
+            fi
+            printf '%s' '$b64' | base64 -d > ~/.claude/.credentials.json.tmp
+            chmod 600 ~/.claude/.credentials.json.tmp
+            mv ~/.claude/.credentials.json.tmp ~/.claude/.credentials.json
+            echo "__SYNCED_CLAUDE_CREDS__"
+            if command -v claude >/dev/null 2>&1; then
+                claude auth status 2>&1 || true
+            fi
+        """.trimIndent()
+        val out = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
+        return (out.success && out.output.contains("__SYNCED_CLAUDE_CREDS__")) to "${out.routeUsed}|${out.output.take(240)}"
+    }
+
+    /**
+     * When S23 rotates a single-use refresh token, update omarchy PC ONLY if PC still holds
+     * the exact same old refresh token — preventing logout collision without overwriting unrelated PC logins.
+     */
+    suspend fun syncRotatedTokenToPcIfMatching(
+        ctx: RingContextSnapshot,
+        oldRefreshToken: String,
+        updated: ClaudeOAuthCredentials
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val activeCreds = ensureFreshCredentials(forceRefresh = false).getOrElse { err ->
-                seedFromSecretsIfNeeded() ?: throw err
+            val remote = readRemotePcCredentials(ctx)
+            if (!shouldAutoSyncRotatedToken(oldRefreshToken, remote)) {
+                return@runCatching false
             }
-            val filePayload = activeCreds.toCredentialsFileJson()
-            val b64 = Base64.encodeToString(filePayload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            val cmd = """
-                mkdir -p ~/.claude && chmod 700 ~/.claude
-                printf '%s' '$b64' | base64 -d > ~/.claude/.credentials.json.tmp
-                chmod 600 ~/.claude/.credentials.json.tmp
-                mv ~/.claude/.credentials.json.tmp ~/.claude/.credentials.json
-                echo "__SYNCED_CLAUDE_CREDS__"
-                if command -v claude >/dev/null 2>&1; then
-                    claude auth status 2>&1 || true
-                fi
-            """.trimIndent()
-            val out = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
-            if (!out.success || !out.output.contains("__SYNCED_CLAUDE_CREDS__")) {
-                throw IllegalStateException("PC sync failed (${out.routeUsed}): ${out.output.take(240)}")
+            val (ok, detail) = writeRemotePcCredentialsWithBackup(ctx, updated)
+            if (!ok) {
+                throw IllegalStateException("Rotated token sync failed ($detail)")
             }
-            "Synced to omarchy ~/.claude/.credentials.json via ${out.routeUsed}"
+            true
+        }
+    }
+
+    suspend fun pushToPc(ctx: RingContextSnapshot, forceOverwrite: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeCreds = ensureFreshCredentials(forceRefresh = false).getOrThrow()
+            val remote = readRemotePcCredentials(ctx)
+            if (remote != null && !shouldOverwritePcCredentials(activeCreds, remote.expiresAtMs, forceOverwrite)) {
+                throw IllegalStateException(
+                    "omarchy PC has a newer Claude OAuth session (${remote.expirySummary()}). Tap 'Pull ← PC' so you don't log out PC."
+                )
+            }
+            val (ok, detail) = writeRemotePcCredentialsWithBackup(ctx, activeCreds)
+            if (!ok) {
+                throw IllegalStateException("PC sync failed: $detail")
+            }
+            val routeLabel = detail.substringBefore('|')
+            "Synced to omarchy ~/.claude/.credentials.json via $routeLabel (backup saved as .bak)"
         }
     }
 

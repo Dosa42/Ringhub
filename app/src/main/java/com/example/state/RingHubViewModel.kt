@@ -19,6 +19,7 @@ import com.example.data.model.ClaudeOAuthSource
 import com.example.data.model.ClaudeOAuthStatus
 import com.example.data.model.CustomEndpoint
 import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
+import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.data.model.DEFAULT_NVIDIA_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODELS
 import com.example.data.model.FileEntry
@@ -84,7 +85,11 @@ data class AgentUiState(
     val selectedBackend: AgentBackend = AgentBackend.GEMINI,
     val claudeAuth: ClaudeAuthState = ClaudeAuthState(),
     val claudeOAuth: ClaudeOAuthStatus = ClaudeOAuthStatus(),
+    val claudeModels: List<String> = DEFAULT_CLAUDE_API_MODELS,
     val selectedClaudeModel: String = DEFAULT_CLAUDE_API_MODEL,
+    val loadingClaudeModels: Boolean = false,
+    val claudeModelsError: String? = null,
+    val claudeModelsLoadedOnce: Boolean = false,
     val nvidiaKeyConfigured: Boolean = false,
     val hasSecretsNvidiaFallback: Boolean = false,
     val nvidiaKeySourceLabel: String = "Not configured",
@@ -191,6 +196,26 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                 )
             )
         }
+        container.claudeOAuthManager.onTokenRotated = { oldRefresh, updated ->
+            val pcOnline = _dashboard.value.pcRoute.activeKind != RouteKind.OFFLINE
+            if (pcOnline) {
+                val ctx = RingContextSnapshot(
+                    config = config.value,
+                    pcRoute = _dashboard.value.pcRoute,
+                    a8Route = _dashboard.value.a8Route,
+                    pcHealth = _dashboard.value.pcHealth,
+                    a8Health = _dashboard.value.a8Health,
+                    macros = macros.value
+                )
+                container.claudeOAuthManager.syncRotatedTokenToPcIfMatching(ctx, oldRefresh, updated).onSuccess { synced ->
+                    if (synced) {
+                        postToast("Auto-synced rotated Claude OAuth token to omarchy")
+                    }
+                }
+            } else if (oldRefresh.isNotBlank()) {
+                postToast("Claude token rotated on S23 while PC offline — tap 'Sync → PC' when online")
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             container.macroRepository.ensureDefaultPresets()
             container.claudeOAuthManager.seedFromSecretsIfNeeded()
@@ -214,10 +239,12 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                 val nvSource = resolveNvidiaKeySourceLabel(runtimeNvKey, secretsAvail, cfg.allowBuildConfigSecretsFallback)
                 _agent.update {
                     val mergedModels = if (cfg.nvidiaModelId in it.nvidiaModels) it.nvidiaModels else listOf(cfg.nvidiaModelId) + it.nvidiaModels
+                    val mergedClaudeModels = if (cfg.claudeApiModelId in it.claudeModels) it.claudeModels else listOf(cfg.claudeApiModelId) + it.claudeModels
                     it.copy(
                         selectedBackend = cfg.preferredAgentBackend,
                         selectedNvidiaModel = cfg.nvidiaModelId,
                         selectedClaudeModel = cfg.claudeApiModelId,
+                        claudeModels = mergedClaudeModels,
                         nvidiaModels = mergedModels,
                         hasSecretsNvidiaFallback = secretsAvail,
                         nvidiaKeyConfigured = nvConfigured,
@@ -804,6 +831,9 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         if (_agent.value.selectedBackend == AgentBackend.NVIDIA && _agent.value.nvidiaKeyConfigured && _agent.value.nvidiaModels.size <= DEFAULT_NVIDIA_MODELS.size) {
             refreshNvidiaModels()
         }
+        if (_agent.value.selectedBackend == AgentBackend.CLAUDE_API && !_agent.value.claudeModelsLoadedOnce && hasClaudeAuthConfigured()) {
+            refreshClaudeModels()
+        }
     }
 
     fun dismissAskRingSheet() {
@@ -821,6 +851,13 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         if (backend == AgentBackend.NVIDIA && _agent.value.nvidiaKeyConfigured && _agent.value.nvidiaModels.size <= DEFAULT_NVIDIA_MODELS.size) {
             refreshNvidiaModels()
         }
+        if (backend == AgentBackend.CLAUDE_API && !_agent.value.claudeModelsLoadedOnce && hasClaudeAuthConfigured()) {
+            refreshClaudeModels()
+        }
+    }
+
+    private fun hasClaudeAuthConfigured(): Boolean {
+        return _agent.value.claudeOAuth.credentials != null || anthropicApiKey.value.isNotBlank()
     }
 
     fun selectNvidiaModel(modelId: String) {
@@ -867,9 +904,46 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
 
     fun selectClaudeApiModel(modelId: String) {
         val clean = modelId.trim().ifBlank { DEFAULT_CLAUDE_API_MODEL }
-        _agent.update { it.copy(selectedClaudeModel = clean) }
+        _agent.update {
+            val list = if (clean in it.claudeModels) it.claudeModels else listOf(clean) + it.claudeModels
+            it.copy(selectedClaudeModel = clean, claudeModels = list)
+        }
         viewModelScope.launch {
             container.configStore.updateConfig { it.copy(claudeApiModelId = clean) }
+        }
+    }
+
+    fun refreshClaudeModels() {
+        if (_agent.value.loadingClaudeModels) return
+        viewModelScope.launch {
+            _agent.update { it.copy(loadingClaudeModels = true, claudeModelsError = null) }
+            container.agentEngine.fetchClaudeModels(
+                anthropicApiKey = anthropicApiKey.value,
+                config = config.value
+            ).fold(
+                onSuccess = { models ->
+                    _agent.update { st ->
+                        val merged = (if (st.selectedClaudeModel in models) models else listOf(st.selectedClaudeModel) + models).distinct()
+                        st.copy(
+                            claudeModels = merged,
+                            loadingClaudeModels = false,
+                            claudeModelsError = null,
+                            claudeModelsLoadedOnce = true
+                        )
+                    }
+                    postToast("Loaded ${models.size} live Claude models")
+                },
+                onFailure = { e ->
+                    val msg = e.message ?: "Failed to load Claude models"
+                    _agent.update {
+                        it.copy(
+                            loadingClaudeModels = false,
+                            claudeModelsError = msg
+                        )
+                    }
+                    postToast(msg)
+                }
+            )
         }
     }
 
@@ -1437,6 +1511,11 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
             postToast("Restored default RingHub routes")
             refreshRing()
         }
+    }
+
+    override fun onCleared() {
+        container.claudeOAuthManager.onTokenRotated = null
+        super.onCleared()
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

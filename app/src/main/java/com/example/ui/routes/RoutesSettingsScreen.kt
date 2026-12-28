@@ -69,7 +69,6 @@ import com.example.data.ai.AppCheckDiagnostics
 import com.example.data.model.AgentBackend
 import com.example.data.model.ClaudeAuthPreference
 import com.example.data.model.ClaudeOAuthStatus
-import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.data.model.NodeId
 import com.example.data.model.RingConfig
 import com.example.data.model.SUPPORTED_GEMINI_MODELS
@@ -94,6 +93,9 @@ fun RoutesSettingsScreen(
     anthropicApiKey: String,
     nvidiaApiKey: String,
     claudeOAuth: ClaudeOAuthStatus,
+    claudeModels: List<String>,
+    loadingClaudeModels: Boolean,
+    claudeModelsError: String?,
     nvidiaKeyConfigured: Boolean,
     nvidiaKeySourceLabel: String,
     nvidiaModels: List<String>,
@@ -103,6 +105,7 @@ fun RoutesSettingsScreen(
     onSaveAnthropicApiKey: (String) -> Unit,
     onSaveNvidiaApiKey: (String) -> Unit,
     onSelectClaudeModel: (String) -> Unit,
+    onRefreshClaudeModels: () -> Unit,
     onImportClaudeOAuthJson: (String) -> Unit,
     onReloadClaudeOAuthFromSecrets: () -> Unit,
     onRefreshClaudeOAuthToken: () -> Unit,
@@ -176,6 +179,7 @@ fun RoutesSettingsScreen(
     var nvidiaKeyDraft by remember(nvidiaApiKey) { mutableStateOf(nvidiaApiKey) }
     var showNvidiaKey by remember { mutableStateOf(false) }
     var anthropicBaseDraft by remember(config.anthropicApiBaseUrl) { mutableStateOf(config.anthropicApiBaseUrl) }
+    var claudeModelDraft by remember(config.claudeApiModelId) { mutableStateOf(config.claudeApiModelId) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -541,6 +545,12 @@ fun RoutesSettingsScreen(
                         }
 
                         Text(
+                            text = "Note: Anthropic refresh tokens are single-use. When S23 refreshes a shared session while omarchy is reachable, it auto-syncs the rotated token (with a .bak backup); if rotated offline, tap 'Pull ← PC' or 'Sync → PC' before launching Claude Code.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Text(
                             "Claude Auth Mode (${config.claudeAuthPreference.label})",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -563,18 +573,44 @@ fun RoutesSettingsScreen(
                             }
                         }
 
-                        Text(
-                            "Claude API Model (${config.claudeApiModelId})",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Claude API Model (${config.claudeApiModelId})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (oauthCreds != null || anthropicApiKey.isNotBlank()) EmeraldOnline else AmberPivot,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!claudeModelsError.isNullOrBlank()) {
+                                    Text(
+                                        claudeModelsError,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CrimsonOffline,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = onRefreshClaudeModels,
+                                enabled = !loadingClaudeModels && (oauthCreds != null || anthropicApiKey.isNotBlank()),
+                                modifier = Modifier.testTag("settings_fetch_claude_models_button")
+                            ) {
+                                Text(if (loadingClaudeModels) "Syncing..." else "Fetch Models", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            DEFAULT_CLAUDE_API_MODELS.forEach { modelId ->
+                            claudeModels.take(20).forEach { modelId ->
                                 FilterChip(
                                     selected = config.claudeApiModelId == modelId,
                                     onClick = { onSelectClaudeModel(modelId) },
@@ -586,6 +622,31 @@ fun RoutesSettingsScreen(
                                     },
                                     modifier = Modifier.testTag("settings_claude_model_${modelId}")
                                 )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = claudeModelDraft,
+                                onValueChange = { claudeModelDraft = it },
+                                label = { Text("Custom Claude Model ID") },
+                                placeholder = { Text("claude-sonnet-4-6") },
+                                textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_custom_claude_model_input")
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    if (claudeModelDraft.isNotBlank()) onSelectClaudeModel(claudeModelDraft)
+                                },
+                                modifier = Modifier.testTag("settings_apply_claude_model_button")
+                            ) {
+                                Text("Use", style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }

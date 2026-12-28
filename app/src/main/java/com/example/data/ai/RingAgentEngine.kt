@@ -14,6 +14,7 @@ import com.example.data.model.AgentTraceStep
 import com.example.data.model.ClaudeAuthPreference
 import com.example.data.model.ClaudeAuthState
 import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
+import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.data.model.DEFAULT_GEMINI_FALLBACK_MODEL
 import com.example.data.model.DEFAULT_GEMINI_PRIMARY_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODEL
@@ -214,6 +215,24 @@ class RingAgentEngine(
                 ThinkingLevel.LOW
             }
         }
+
+        internal fun parseAnthropicModelsResponse(rawJson: String): List<String> {
+            val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return DEFAULT_CLAUDE_API_MODELS
+            val data = json.optJSONArray("data") ?: return DEFAULT_CLAUDE_API_MODELS
+            data class ModelEntry(val id: String, val createdAt: String)
+            val entries = (0 until data.length()).mapNotNull { idx ->
+                val obj = data.optJSONObject(idx) ?: return@mapNotNull null
+                val id = obj.optString("id", "").trim()
+                if (id.isBlank()) return@mapNotNull null
+                val created = obj.optString("created_at", "").trim()
+                ModelEntry(id, created)
+            }
+            val sortedIds = entries
+                .sortedWith(compareByDescending<ModelEntry> { it.createdAt }.thenBy { it.id })
+                .map { it.id }
+                .distinct()
+            return sortedIds.ifEmpty { DEFAULT_CLAUDE_API_MODELS }
+        }
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -364,6 +383,100 @@ class RingAgentEngine(
             } else {
                 (DEFAULT_NVIDIA_MODELS.filter { it in remoteIds } + remoteIds).distinct()
             }
+        }
+    }
+
+    suspend fun fetchClaudeModels(
+        anthropicApiKey: String,
+        config: RingConfig
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val manualCleanKey = anthropicApiKey.trim()
+            val manualIsOAuth = manualCleanKey.startsWith("sk-ant-oat")
+            val manualStandardApiKey = manualCleanKey.takeIf { it.isNotBlank() && !manualIsOAuth }
+            val authPref = config.claudeAuthPreference
+
+            val oauthResult = if (authPref != ClaudeAuthPreference.API_KEY_ONLY &&
+                claudeOAuthManager.seedFromSecretsIfNeeded() != null
+            ) {
+                claudeOAuthManager.ensureFreshCredentials(forceRefresh = false)
+            } else {
+                null
+            }
+
+            var activeOAuthToken: String? = when (authPref) {
+                ClaudeAuthPreference.API_KEY_ONLY -> if (manualIsOAuth) manualCleanKey else null
+                ClaudeAuthPreference.OAUTH_FIRST, ClaudeAuthPreference.AUTO -> {
+                    oauthResult?.getOrNull()?.accessToken ?: if (manualIsOAuth) manualCleanKey else null
+                }
+            }
+
+            if (activeOAuthToken.isNullOrBlank() && manualStandardApiKey.isNullOrBlank() && !manualIsOAuth) {
+                val detail = oauthResult?.exceptionOrNull()?.message?.let { " ($it)" }.orEmpty()
+                throw IllegalStateException(
+                    "No Claude OAuth session or Anthropic API key configured$detail. Import .credentials.json or add an API key in Routes & Settings."
+                )
+            }
+
+            val baseUrl = config.anthropicApiBaseUrl
+                .trim()
+                .trimEnd('/')
+                .removeSuffix("/v1/messages")
+                .ifBlank { "https://api.anthropic.com" }
+            val modelsUrl = "$baseUrl/v1/models?limit=100"
+            val useCliHeaders = config.claudeCliHeadersEnabled
+
+            fun executeModelsCall(bearerToken: String?, xApiKey: String?): Pair<Int, String> {
+                val builder = Request.Builder()
+                    .url(modelsUrl)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("Accept", "application/json")
+                if (!bearerToken.isNullOrBlank()) {
+                    builder.header("Authorization", "Bearer $bearerToken")
+                    if (useCliHeaders) {
+                        builder
+                            .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
+                            .header("user-agent", "claude-cli/2.1.2")
+                    }
+                } else if (!xApiKey.isNullOrBlank()) {
+                    builder.header("x-api-key", xApiKey)
+                }
+                return HttpClients.commandClient.newCall(builder.get().build()).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+            }
+
+            var usingOAuth = !activeOAuthToken.isNullOrBlank()
+            var (code, body) = executeModelsCall(
+                bearerToken = if (usingOAuth) activeOAuthToken else null,
+                xApiKey = if (!usingOAuth) manualStandardApiKey else null
+            )
+
+            if (code == 401 && usingOAuth && !manualIsOAuth) {
+                val newAccess = claudeOAuthManager.ensureFreshCredentials(forceRefresh = true).getOrNull()?.accessToken
+                if (!newAccess.isNullOrBlank()) {
+                    activeOAuthToken = newAccess
+                    val retry = executeModelsCall(bearerToken = activeOAuthToken, xApiKey = null)
+                    code = retry.first
+                    body = retry.second
+                }
+            }
+
+            if ((code == 401 || code == 403) &&
+                usingOAuth &&
+                authPref == ClaudeAuthPreference.AUTO &&
+                !manualStandardApiKey.isNullOrBlank()
+            ) {
+                usingOAuth = false
+                val retry = executeModelsCall(bearerToken = null, xApiKey = manualStandardApiKey)
+                code = retry.first
+                body = retry.second
+            }
+
+            if (code !in 200..299) {
+                throw IllegalStateException("Anthropic /v1/models HTTP $code: ${body.take(280)}")
+            }
+            parseAnthropicModelsResponse(body)
         }
     }
 
@@ -616,20 +729,6 @@ class RingAgentEngine(
             throw IllegalStateException("Claude Code CLI (`claude`) is not installed or not in PATH on omarchy.")
         }
 
-        val needsCliLogin = raw.contains("not logged in", ignoreCase = true) ||
-            raw.contains("please run claude login", ignoreCase = true) ||
-            (raw.contains("authentication", ignoreCase = true) && !shellOut.success)
-
-        if (needsCliLogin) {
-            val syncedRetry = claudeOAuthManager.seedFromSecretsIfNeeded()?.let {
-                claudeOAuthManager.pushToPc(ctx).isSuccess
-            } ?: false
-            if (syncedRetry) {
-                shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, syncCmd)
-                raw = shellOut.output
-            }
-        }
-
         if (raw.contains("not logged in", ignoreCase = true) ||
             raw.contains("please run claude login", ignoreCase = true) ||
             (raw.contains("authentication", ignoreCase = true) && !shellOut.success)
@@ -642,7 +741,9 @@ class RingAgentEngine(
                 isRunning = false
             )
             onStepUpdate(steps.toList())
-            throw IllegalStateException("Claude Code requires sign-in on omarchy. Tap 'Sync OAuth to PC' or 'Sign In via PTY' above.")
+            throw IllegalStateException(
+                "Claude Code requires sign-in on omarchy. RingHub did not overwrite ~/.claude/.credentials.json to protect your PC session — tap 'Sign In via PTY' or manually sync in Routes & Settings."
+            )
         }
 
         val parsedSteps = mutableListOf<AgentTraceStep>()
@@ -816,7 +917,7 @@ class RingAgentEngine(
 
         val elapsed = (SystemClock.elapsedRealtime() - startTime).coerceAtLeast(1L)
         val rawStr = rawAccum.toString()
-        val finalOk = (exitCode ?: 0) == 0
+        val finalOk = exitCode == 0
 
         if (rawStr.contains("not logged in", ignoreCase = true) ||
             rawStr.contains("please run claude login", ignoreCase = true) ||

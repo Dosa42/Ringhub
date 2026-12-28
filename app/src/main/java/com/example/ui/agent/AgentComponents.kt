@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -87,7 +88,6 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
-import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.state.AgentUiState
 import com.example.ui.components.StatusDot
 import com.example.ui.theme.AmberPivot
@@ -113,6 +113,7 @@ fun AgentPane(
     onSelectNvidiaModel: (String) -> Unit,
     onRefreshNvidiaModels: () -> Unit,
     onSelectClaudeModel: (String) -> Unit = {},
+    onRefreshClaudeModels: () -> Unit = {},
     onRefreshClaudeOAuth: () -> Unit = {},
     onSyncClaudeOAuthToPc: () -> Unit = {},
     onOpenRoutesSettings: () -> Unit = {},
@@ -125,6 +126,7 @@ fun AgentPane(
 ) {
     var inputDraft by remember(seedPrompt) { mutableStateOf(seedPrompt) }
     var nvidiaMenuExpanded by remember { mutableStateOf(false) }
+    var claudeMenuExpanded by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text?.length) {
@@ -479,12 +481,98 @@ fun AgentPane(
                     }
 
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Model: ${state.selectedClaudeModel}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!state.claudeModelsError.isNullOrBlank()) {
+                                Text(
+                                    text = state.claudeModelsError,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CrimsonOffline,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = onRefreshClaudeModels,
+                                enabled = !state.loadingClaudeModels && (creds != null || anthropicKeyConfigured),
+                                modifier = Modifier.testTag("agent_fetch_claude_models_button")
+                            ) {
+                                if (state.loadingClaudeModels) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = accent
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Rounded.CloudDownload,
+                                        contentDescription = "Fetch live Claude models",
+                                        tint = accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Box {
+                                OutlinedButton(
+                                    onClick = { claudeMenuExpanded = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("claude_model_dropdown_button")
+                                ) {
+                                    Text("Models", style = MaterialTheme.typography.labelSmall, color = accent)
+                                    Icon(
+                                        Icons.Rounded.ExpandMore,
+                                        contentDescription = "Pick Claude model",
+                                        tint = accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = claudeMenuExpanded,
+                                    onDismissRequest = { claudeMenuExpanded = false }
+                                ) {
+                                    state.claudeModels.take(40).forEach { modelId ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = modelId,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = MonoFont,
+                                                        fontWeight = if (modelId == state.selectedClaudeModel) FontWeight.Bold else FontWeight.Normal
+                                                    ),
+                                                    color = if (modelId == state.selectedClaudeModel) EmeraldOnline else MaterialTheme.colorScheme.onSurface
+                                                )
+                                            },
+                                            onClick = {
+                                                claudeMenuExpanded = false
+                                                onSelectClaudeModel(modelId)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        DEFAULT_CLAUDE_API_MODELS.forEach { modelId ->
+                        state.claudeModels.take(10).forEach { modelId ->
                             FilterChip(
                                 selected = state.selectedClaudeModel == modelId,
                                 onClick = { onSelectClaudeModel(modelId) },
@@ -1016,6 +1104,7 @@ fun AskRingBottomSheet(
     onSelectNvidiaModel: (String) -> Unit,
     onRefreshNvidiaModels: () -> Unit,
     onSelectClaudeModel: (String) -> Unit = {},
+    onRefreshClaudeModels: () -> Unit = {},
     onRefreshClaudeOAuth: () -> Unit = {},
     onSyncClaudeOAuthToPc: () -> Unit = {},
     onOpenRoutesSettings: () -> Unit = {},
@@ -1086,6 +1175,7 @@ fun AskRingBottomSheet(
                 onSelectNvidiaModel = onSelectNvidiaModel,
                 onRefreshNvidiaModels = onRefreshNvidiaModels,
                 onSelectClaudeModel = onSelectClaudeModel,
+                onRefreshClaudeModels = onRefreshClaudeModels,
                 onRefreshClaudeOAuth = onRefreshClaudeOAuth,
                 onSyncClaudeOAuthToPc = onSyncClaudeOAuthToPc,
                 onOpenRoutesSettings = onOpenRoutesSettings,
