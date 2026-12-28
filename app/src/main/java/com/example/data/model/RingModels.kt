@@ -110,7 +110,7 @@ data class RingConfig(
     val pinnedPcRouteId: String? = null, // null = Auto Failover; "PIVOT" = force via A8
     val pinnedA8RouteId: String? = null, // null = Auto Failover; "PIVOT" = force via PC
     val enablePivotBackup: Boolean = true,
-    val defaultS23DownloadDir: String = "/sdcard/Download",
+    val defaultS23DownloadDir: String = "app://downloads",
     val defaultPcDownloadDir: String = "/home/dosa/Downloads",
     val defaultA8DownloadDir: String = "/root",
     val sshAliases: Map<String, String> = mapOf(
@@ -125,7 +125,12 @@ data class RingConfig(
     val preferredAgentBackend: AgentBackend = AgentBackend.GEMINI,
     val claudeWorkDir: String = "/home/dosa",
     val nvidiaModelId: String = DEFAULT_NVIDIA_MODEL,
-    val claudeApiModelId: String = DEFAULT_CLAUDE_API_MODEL
+    val claudeApiModelId: String = DEFAULT_CLAUDE_API_MODEL,
+    val claudeAuthPreference: ClaudeAuthPreference = ClaudeAuthPreference.AUTO,
+    val claudeCliHeadersEnabled: Boolean = true,
+    val claudeSkipPermissions: Boolean = true,
+    val anthropicApiBaseUrl: String = "https://api.anthropic.com",
+    val allowBuildConfigSecretsFallback: Boolean = true
 ) {
     fun toJsonString(): String {
         val obj = JSONObject()
@@ -161,6 +166,11 @@ data class RingConfig(
         obj.put("claudeWorkDir", claudeWorkDir)
         obj.put("nvidiaModelId", nvidiaModelId)
         obj.put("claudeApiModelId", claudeApiModelId)
+        obj.put("claudeAuthPreference", claudeAuthPreference.name)
+        obj.put("claudeCliHeadersEnabled", claudeCliHeadersEnabled)
+        obj.put("claudeSkipPermissions", claudeSkipPermissions)
+        obj.put("anthropicApiBaseUrl", anthropicApiBaseUrl)
+        obj.put("allowBuildConfigSecretsFallback", allowBuildConfigSecretsFallback)
         return obj.toString(2)
     }
 
@@ -233,7 +243,7 @@ data class RingConfig(
                 pinnedPcRouteId = obj.optString("pinnedPcRouteId", "").ifBlank { null },
                 pinnedA8RouteId = obj.optString("pinnedA8RouteId", "").ifBlank { null },
                 enablePivotBackup = obj.optBoolean("enablePivotBackup", true),
-                defaultS23DownloadDir = obj.optString("defaultS23DownloadDir", "/sdcard/Download"),
+                defaultS23DownloadDir = obj.optString("defaultS23DownloadDir", "app://downloads"),
                 defaultPcDownloadDir = obj.optString("defaultPcDownloadDir", "/home/dosa/Downloads"),
                 defaultA8DownloadDir = obj.optString("defaultA8DownloadDir", "/root"),
                 sshAliases = aliases,
@@ -246,7 +256,14 @@ data class RingConfig(
                 }.getOrDefault(AgentBackend.GEMINI),
                 claudeWorkDir = obj.optString("claudeWorkDir", "/home/dosa"),
                 nvidiaModelId = obj.optString("nvidiaModelId", DEFAULT_NVIDIA_MODEL).ifBlank { DEFAULT_NVIDIA_MODEL },
-                claudeApiModelId = obj.optString("claudeApiModelId", DEFAULT_CLAUDE_API_MODEL).ifBlank { DEFAULT_CLAUDE_API_MODEL }
+                claudeApiModelId = obj.optString("claudeApiModelId", DEFAULT_CLAUDE_API_MODEL).ifBlank { DEFAULT_CLAUDE_API_MODEL },
+                claudeAuthPreference = runCatching {
+                    ClaudeAuthPreference.valueOf(obj.optString("claudeAuthPreference", ClaudeAuthPreference.AUTO.name))
+                }.getOrDefault(ClaudeAuthPreference.AUTO),
+                claudeCliHeadersEnabled = obj.optBoolean("claudeCliHeadersEnabled", true),
+                claudeSkipPermissions = obj.optBoolean("claudeSkipPermissions", true),
+                anthropicApiBaseUrl = obj.optString("anthropicApiBaseUrl", "https://api.anthropic.com").ifBlank { "https://api.anthropic.com" },
+                allowBuildConfigSecretsFallback = obj.optBoolean("allowBuildConfigSecretsFallback", true)
             )
         }
     }
@@ -343,7 +360,7 @@ data class S23LocalInfo(
     val interfaces: List<Pair<String, String>> = emptyList(),
     val detectedTailscaleIp: String = "",
     val detectedLanIp: String = "",
-    val hasAllFilesAccess: Boolean = false,
+    val appDownloadsPath: String = "",
     val safTreeUri: String? = null
 )
 
@@ -467,9 +484,15 @@ val DEFAULT_CLAUDE_API_MODELS = listOf(
     "claude-sonnet-4-20250514"
 )
 
+enum class ClaudeAuthPreference(val label: String) {
+    AUTO("Auto (OAuth + Key Fallback)"),
+    OAUTH_FIRST("OAuth Bearer Only"),
+    API_KEY_ONLY("Standard API Key Only")
+}
+
 enum class AgentBackend(val label: String, val subtitle: String) {
     GEMINI("Gemini", "gemini-4-hydrogen • Firebase AI Logic"),
-    NVIDIA("NVIDIA", "NIM Cloud • Secret Store Key"),
+    NVIDIA("NVIDIA", "NIM Cloud • Runtime / Secrets Key"),
     CLAUDE_CODE("Claude Code", "omarchy CLI • Claude Sign-In"),
     CLAUDE_API("Claude API", "Anthropic OAuth / API")
 }
@@ -527,6 +550,7 @@ data class ClaudeOAuthCredentials(
     val source: ClaudeOAuthSource = ClaudeOAuthSource.IMPORTED
 ) {
     val isConfigured: Boolean get() = accessToken.isNotBlank()
+    val canAutoRefresh: Boolean get() = refreshToken.isNotBlank()
 
     fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
         expiresAtMs > 0L && nowMs >= expiresAtMs
@@ -542,9 +566,13 @@ data class ClaudeOAuthCredentials(
     }
 
     fun expirySummary(nowMs: Long = System.currentTimeMillis()): String {
-        if (expiresAtMs <= 0L) return "No expiry metadata"
+        if (expiresAtMs <= 0L) {
+            return if (canAutoRefresh) "Refresh token available" else "Access token only (no auto-refresh)"
+        }
         val remainingMs = expiresAtMs - nowMs
-        if (remainingMs <= 0L) return "Expired (will auto-refresh)"
+        if (remainingMs <= 0L) {
+            return if (canAutoRefresh) "Expired (will auto-refresh)" else "Expired (no refresh token — re-import)"
+        }
         val totalMinutes = remainingMs / 60_000L
         val days = totalMinutes / (60 * 24)
         val hours = (totalMinutes % (60 * 24)) / 60

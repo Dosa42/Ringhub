@@ -38,6 +38,8 @@ class ClaudeOAuthManager(
     suspend fun seedFromSecretsIfNeeded(): ClaudeOAuthCredentials? = withContext(Dispatchers.IO) {
         val existing = configStore.claudeOAuthFlow.first()
         if (existing != null) return@withContext existing
+        val cfg = configStore.configFlow.first()
+        if (!cfg.allowBuildConfigSecretsFallback) return@withContext null
         val cleared = configStore.claudeOAuthClearedFlow.first()
         if (cleared) return@withContext null
         val fallbackRaw = getSecretsFallbackRaw() ?: return@withContext null
@@ -80,20 +82,30 @@ class ClaudeOAuthManager(
                         return@runCatching current
                     }
                     if (current.refreshToken.isBlank()) {
+                        if (forceRefresh) {
+                            throw IllegalStateException("Stored token has no refreshToken (access-only token). Import full ~/.claude/.credentials.json to auto-refresh.")
+                        }
                         if (!current.isExpired()) return@runCatching current
-                        throw IllegalStateException("Claude OAuth token expired and has no refreshToken. Re-import .credentials.json.")
+                        throw IllegalStateException("Claude OAuth token expired and has no refreshToken. Re-import ~/.claude/.credentials.json or add an API key.")
                     }
+
+                    val cfg = configStore.configFlow.first()
+                    val base = cfg.anthropicApiBaseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com" }
+                    val tokenUrl = if (base == "https://api.anthropic.com") CLAUDE_OAUTH_TOKEN_URL else "$base/v1/oauth/token"
 
                     val body = JSONObject()
                         .put("grant_type", "refresh_token")
                         .put("refresh_token", current.refreshToken)
                         .put("client_id", CLAUDE_OAUTH_CLIENT_ID)
 
-                    val req = Request.Builder()
-                        .url(CLAUDE_OAUTH_TOKEN_URL)
+                    val reqBuilder = Request.Builder()
+                        .url(tokenUrl)
                         .header("Content-Type", "application/json")
                         .header("Accept", "application/json")
-                        .header("User-Agent", "claude-cli/2.1.2")
+                    if (cfg.claudeCliHeadersEnabled) {
+                        reqBuilder.header("User-Agent", "claude-cli/2.1.2")
+                    }
+                    val req = reqBuilder
                         .post(body.toString().toRequestBody(jsonMediaType))
                         .build()
 

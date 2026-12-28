@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
             val console by viewModel.console.collectAsStateWithLifecycle()
             val agent by viewModel.agent.collectAsStateWithLifecycle()
             val anthropicApiKey by viewModel.anthropicApiKey.collectAsStateWithLifecycle()
+            val nvidiaApiKey by viewModel.nvidiaApiKey.collectAsStateWithLifecycle()
             val history by viewModel.shellHistory.collectAsStateWithLifecycle()
             val safTreeUri by viewModel.safTreeUri.collectAsStateWithLifecycle()
             val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
@@ -172,7 +173,6 @@ class MainActivity : ComponentActivity() {
                                 state = files,
                                 transfers = transfers,
                                 config = config,
-                                hasAllFilesAccess = dashboard.s23Info.hasAllFilesAccess,
                                 safTreeUri = safTreeUri,
                                 onSelectNode = viewModel::selectFileNode,
                                 onLoadPath = viewModel::loadDirectory,
@@ -256,12 +256,16 @@ class MainActivity : ComponentActivity() {
                             RingTab.ROUTES -> RoutesSettingsScreen(
                                 config = config,
                                 anthropicApiKey = anthropicApiKey,
+                                nvidiaApiKey = nvidiaApiKey,
                                 claudeOAuth = agent.claudeOAuth,
                                 nvidiaKeyConfigured = agent.nvidiaKeyConfigured,
+                                nvidiaKeySourceLabel = agent.nvidiaKeySourceLabel,
                                 nvidiaModels = agent.nvidiaModels,
                                 loadingNvidiaModels = agent.loadingNvidiaModels,
+                                appCheckDiagnostics = agent.appCheck,
                                 onUpdateConfig = viewModel::updateConfig,
                                 onSaveAnthropicApiKey = viewModel::saveAnthropicApiKey,
+                                onSaveNvidiaApiKey = viewModel::saveNvidiaApiKey,
                                 onSelectClaudeModel = viewModel::selectClaudeApiModel,
                                 onImportClaudeOAuthJson = viewModel::importClaudeOAuthJson,
                                 onReloadClaudeOAuthFromSecrets = viewModel::reloadClaudeOAuthFromSecrets,

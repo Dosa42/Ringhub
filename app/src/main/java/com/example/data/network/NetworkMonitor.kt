@@ -103,11 +103,8 @@ class NetworkMonitor(private val context: Context) {
             }
         }
 
-        val allFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            true
-        }
+        val appDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+            ?: context.filesDir.resolve("downloads").absolutePath
 
         return S23LocalInfo(
             model = "${Build.MANUFACTURER} ${Build.MODEL}",
@@ -116,7 +113,7 @@ class NetworkMonitor(private val context: Context) {
             interfaces = interfaces,
             detectedTailscaleIp = tailscaleIp,
             detectedLanIp = lanIp,
-            hasAllFilesAccess = allFiles,
+            appDownloadsPath = appDownloads,
             safTreeUri = safTreeUri
         )
     }

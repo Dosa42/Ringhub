@@ -2,8 +2,6 @@ package com.example.ui.files
 
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -92,6 +90,7 @@ import com.example.data.model.NodeId
 import com.example.data.model.RingConfig
 import com.example.data.model.TransferStatus
 import com.example.data.model.TransferTask
+import com.example.data.transfer.FileTransferManager
 import com.example.state.FileBrowserState
 import com.example.ui.components.MonospaceOutputBox
 import com.example.ui.components.formatBytes
@@ -108,7 +107,6 @@ fun FileHubScreen(
     state: FileBrowserState,
     transfers: List<TransferTask>,
     config: RingConfig,
-    hasAllFilesAccess: Boolean,
     safTreeUri: String?,
     onSelectNode: (NodeId) -> Unit,
     onLoadPath: (NodeId, String) -> Unit,
@@ -281,6 +279,7 @@ fun FileHubScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 bookmarksFor(currentNode).forEach { bm ->
+                    val label = if (bm == FileTransferManager.APP_DOWNLOADS_ALIAS) "App Downloads" else bm
                     Surface(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -290,7 +289,7 @@ fun FileHubScreen(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                     ) {
                         Text(
-                            text = bm,
+                            text = label,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -298,10 +297,29 @@ fun FileHubScreen(
                     }
                 }
                 if (currentNode == NodeId.S23) {
+                    if (!safTreeUri.isNullOrBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable { onLoadPath(NodeId.S23, safTreeUri) }
+                                .testTag("file_saf_saved_chip"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = EmeraldOnline.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, EmeraldOnline.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "SAF Folder",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldOnline,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                     Surface(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .clickable { safLauncher.launch(null) },
+                            .clickable { safLauncher.launch(null) }
+                            .testTag("file_saf_picker_chip"),
                         shape = RoundedCornerShape(8.dp),
                         color = CyanLink.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, CyanLink.copy(alpha = 0.5f))
@@ -313,28 +331,6 @@ fun FileHubScreen(
                         ) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = CyanLink, modifier = Modifier.size(14.dp))
                             Text("SAF Picker", style = MaterialTheme.typography.labelSmall, color = CyanLink)
-                        }
-                    }
-                    if (!hasAllFilesAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        Surface(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clickable {
-                                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                                        data = Uri.parse("package:${context.packageName}")
-                                    }
-                                    runCatching { context.startActivity(intent) }
-                                },
-                            shape = RoundedCornerShape(8.dp),
-                            color = AmberPivot.copy(alpha = 0.15f),
-                            border = BorderStroke(1.dp, AmberPivot.copy(alpha = 0.6f))
-                        ) {
-                            Text(
-                                "All Files Access",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmberPivot,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
                         }
                     }
                 }
@@ -377,26 +373,32 @@ fun FileHubScreen(
                         task = task,
                         onCancel = { onCancelTransfer(task.id) },
                         onRetry = { onRetryTransfer(task.id) },
-                        onShareLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                        onShareLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23) {
                             {
+                                val isSafOut = task.targetPath.startsWith("content://")
                                 val localEntry = FileEntry(
                                     node = NodeId.S23,
                                     name = task.fileName,
                                     fullPath = task.targetPath,
                                     isDirectory = false,
-                                    sizeBytes = task.totalBytes
+                                    sizeBytes = task.totalBytes,
+                                    isSaf = isSafOut,
+                                    safUriString = if (isSafOut) task.targetPath else null
                                 )
                                 onPullAndShare(localEntry, false)
                             }
                         } else null,
-                        onOpenLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                        onOpenLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23) {
                             {
+                                val isSafOut = task.targetPath.startsWith("content://")
                                 val localEntry = FileEntry(
                                     node = NodeId.S23,
                                     name = task.fileName,
                                     fullPath = task.targetPath,
                                     isDirectory = false,
-                                    sizeBytes = task.totalBytes
+                                    sizeBytes = task.totalBytes,
+                                    isSaf = isSafOut,
+                                    safUriString = if (isSafOut) task.targetPath else null
                                 )
                                 onPullAndShare(localEntry, true)
                             }
@@ -533,26 +535,32 @@ fun FileHubScreen(
                                 task = task,
                                 onCancel = { onCancelTransfer(task.id) },
                                 onRetry = { onRetryTransfer(task.id) },
-                                onShareLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                                onShareLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23) {
                                     {
+                                        val isSafOut = task.targetPath.startsWith("content://")
                                         val localEntry = FileEntry(
                                             node = NodeId.S23,
                                             name = task.fileName,
                                             fullPath = task.targetPath,
                                             isDirectory = false,
-                                            sizeBytes = task.totalBytes
+                                            sizeBytes = task.totalBytes,
+                                            isSaf = isSafOut,
+                                            safUriString = if (isSafOut) task.targetPath else null
                                         )
                                         onPullAndShare(localEntry, false)
                                     }
                                 } else null,
-                                onOpenLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                                onOpenLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23) {
                                     {
+                                        val isSafOut = task.targetPath.startsWith("content://")
                                         val localEntry = FileEntry(
                                             node = NodeId.S23,
                                             name = task.fileName,
                                             fullPath = task.targetPath,
                                             isDirectory = false,
-                                            sizeBytes = task.totalBytes
+                                            sizeBytes = task.totalBytes,
+                                            isSaf = isSafOut,
+                                            safUriString = if (isSafOut) task.targetPath else null
                                         )
                                         onPullAndShare(localEntry, true)
                                     }
@@ -937,13 +945,13 @@ private fun TransferRow(
 }
 
 private fun defaultPath(node: NodeId): String = when (node) {
-    NodeId.S23 -> "/sdcard/Download"
+    NodeId.S23 -> FileTransferManager.APP_DOWNLOADS_ALIAS
     NodeId.PC -> "/home/dosa"
     NodeId.A8 -> "/root"
 }
 
 private fun bookmarksFor(node: NodeId): List<String> = when (node) {
-    NodeId.S23 -> listOf("/sdcard/Download", "/sdcard")
+    NodeId.S23 -> listOf(FileTransferManager.APP_DOWNLOADS_ALIAS, "/sdcard/Download")
     NodeId.PC -> listOf("/home/dosa", "/home/dosa/Downloads", "/root", "/tmp", "/")
     NodeId.A8 -> listOf("/root", "/etc/a8-ring", "/var/log", "/tmp", "/")
 }

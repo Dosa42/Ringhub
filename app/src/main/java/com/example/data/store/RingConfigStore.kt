@@ -16,6 +16,7 @@ class RingConfigStore(private val context: Context) {
     private val keyConfigJson = stringPreferencesKey("ring_config_json")
     private val keySafTreeUri = stringPreferencesKey("saf_tree_uri")
     private val keyAnthropicApiKey = stringPreferencesKey("anthropic_api_key")
+    private val keyNvidiaApiKey = stringPreferencesKey("nvidia_api_key")
     private val keyClaudeOAuthJson = stringPreferencesKey("claude_oauth_json")
     private val keyClaudeOAuthCleared = booleanPreferencesKey("claude_oauth_cleared")
 
@@ -34,6 +35,10 @@ class RingConfigStore(private val context: Context) {
 
     val anthropicApiKeyFlow: Flow<String> = context.ringDataStore.data.map { prefs ->
         prefs[keyAnthropicApiKey].orEmpty()
+    }
+
+    val nvidiaApiKeyFlow: Flow<String> = context.ringDataStore.data.map { prefs ->
+        prefs[keyNvidiaApiKey].orEmpty()
     }
 
     val claudeOAuthFlow: Flow<ClaudeOAuthCredentials?> = context.ringDataStore.data.map { prefs ->
@@ -81,6 +86,17 @@ class RingConfigStore(private val context: Context) {
                 prefs.remove(keyAnthropicApiKey)
             } else {
                 prefs[keyAnthropicApiKey] = trimmed
+            }
+        }
+    }
+
+    suspend fun saveNvidiaApiKey(key: String) {
+        context.ringDataStore.edit { prefs ->
+            val trimmed = key.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(keyNvidiaApiKey)
+            } else {
+                prefs[keyNvidiaApiKey] = trimmed
             }
         }
     }

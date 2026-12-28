@@ -3,6 +3,7 @@ package com.example.data.transfer
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Environment
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -136,16 +137,33 @@ class FileTransferManager(
         }
     }
 
-    private fun listLocalS23(path: String): List<FileEntry> {
-        if (path.startsWith("content://")) {
-            return listSafDirectory(Uri.parse(path))
+    fun appDownloadsDir(): File {
+        val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: File(context.filesDir, "downloads")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun resolveS23Path(path: String): String {
+        val trimmed = path.trim()
+        return if (trimmed.isEmpty() || trimmed.equals(APP_DOWNLOADS_ALIAS, ignoreCase = true)) {
+            appDownloadsDir().absolutePath
+        } else {
+            trimmed
         }
-        val dir = File(path)
+    }
+
+    private fun listLocalS23(path: String): List<FileEntry> {
+        val resolved = resolveS23Path(path)
+        if (resolved.startsWith("content://")) {
+            return listSafDirectory(Uri.parse(resolved))
+        }
+        val dir = File(resolved)
         if (!dir.exists() || !dir.isDirectory) {
-            throw IllegalStateException("Cannot access $path — grant All Files Access or pick a SAF folder.")
+            throw IllegalStateException("Cannot access $resolved under Scoped Storage — use 'App Downloads' or pick a SAF folder.")
         }
         val children = dir.listFiles()
-            ?: throw IllegalStateException("Permission denied listing $path — enable All Files Access or use SAF.")
+            ?: throw IllegalStateException("Folder $resolved is restricted by Android Scoped Storage — tap 'Pick SAF Folder' or 'App Downloads'.")
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
         return children.map { f ->
             FileEntry(
@@ -446,16 +464,25 @@ class FileTransferManager(
             val full = if (parentPath == "/") "/$dirName" else "${parentPath.trimEnd('/')}/$dirName"
             when (node) {
                 NodeId.S23 -> {
-                    if (parentPath.startsWith("content://")) {
-                        val parentUri = Uri.parse(parentPath)
+                    val resolvedParent = resolveS23Path(parentPath)
+                    if (resolvedParent.startsWith("content://")) {
+                        val parentUri = Uri.parse(resolvedParent)
+                        val targetDocUri = if (DocumentsContract.isDocumentUri(context, parentUri)) {
+                            parentUri
+                        } else {
+                            DocumentsContract.buildDocumentUriUsingTree(
+                                parentUri,
+                                DocumentsContract.getTreeDocumentId(parentUri)
+                            )
+                        }
                         DocumentsContract.createDocument(
                             context.contentResolver,
-                            parentUri,
+                            targetDocUri,
                             DocumentsContract.Document.MIME_TYPE_DIR,
                             dirName
-                        )
+                        ) ?: throw IllegalStateException("SAF folder creation failed")
                     } else {
-                        val f = File(parentPath, dirName)
+                        val f = File(resolvedParent, dirName)
                         if (!f.mkdirs() && !f.exists()) throw IllegalStateException("mkdir failed")
                     }
                     Unit
@@ -483,7 +510,13 @@ class FileTransferManager(
         activeA8: ResolvedRoute?,
         onComplete: ((File?) -> Unit)? = null
     ): String {
-        val targetPath = if (targetDir == "/") "/${source.name}" else "${targetDir.trimEnd('/')}/${source.name}"
+        val resolvedTargetDir = if (targetNode == NodeId.S23) resolveS23Path(targetDir) else targetDir
+        val isSafDest = targetNode == NodeId.S23 && resolvedTargetDir.startsWith("content://")
+        val targetPath = when {
+            isSafDest -> "$resolvedTargetDir/${source.name}"
+            resolvedTargetDir == "/" -> "/${source.name}"
+            else -> "${resolvedTargetDir.trimEnd('/')}/${source.name}"
+        }
         val id = UUID.randomUUID().toString()
         val task = TransferTask(
             id = id,
@@ -495,14 +528,17 @@ class FileTransferManager(
             targetDir = targetDir,
             totalBytes = source.sizeBytes,
             routeUsed = "${source.node.shortLabel} → ${targetNode.shortLabel}",
-            isSaf = source.isSaf,
+            isSaf = source.isSaf || isSafDest,
             safUriString = source.safUriString,
             isUriUpload = false
         )
         addTask(task)
 
         val job = transferScope.launch {
+            var stagedTemp: File? = null
             try {
+                var finalTargetPath = targetPath
+                var finalSafUri: String? = null
                 val pulledLocal: File? = when {
                     source.node == NodeId.S23 && targetNode == NodeId.A8 -> {
                         val stream = openS23Input(source)
@@ -510,10 +546,19 @@ class FileTransferManager(
                         null
                     }
                     source.node == NodeId.A8 && targetNode == NodeId.S23 -> {
-                        val dest = File(targetDir, source.name)
+                        val dest = if (isSafDest) {
+                            File(context.cacheDir, "saf_stage_${id}_${source.name}").also { stagedTemp = it }
+                        } else {
+                            File(resolvedTargetDir, source.name)
+                        }
                         dest.parentFile?.mkdirs()
                         pullFromA8ToFile(id, source.fullPath, source.sizeBytes, dest, config, activeA8, activePc)
-                        dest
+                        if (isSafDest) {
+                            val safUri = writeFileToSafTree(Uri.parse(resolvedTargetDir), source.name, dest)
+                            finalTargetPath = safUri.toString()
+                            finalSafUri = safUri.toString()
+                        }
+                        if (isSafDest && onComplete == null) null else dest
                     }
                     source.node == NodeId.S23 && targetNode == NodeId.PC -> {
                         val uploadedViaBridge = if (source.sizeBytes > 0) {
@@ -526,13 +571,22 @@ class FileTransferManager(
                         null
                     }
                     source.node == NodeId.PC && targetNode == NodeId.S23 -> {
-                        val dest = File(targetDir, source.name)
+                        val dest = if (isSafDest) {
+                            File(context.cacheDir, "saf_stage_${id}_${source.name}").also { stagedTemp = it }
+                        } else {
+                            File(resolvedTargetDir, source.name)
+                        }
                         dest.parentFile?.mkdirs()
                         val pulledViaBridge = tryPullViaPcBridge(id, source.fullPath, source.sizeBytes, dest, config, activePc)
                         if (!pulledViaBridge) {
                             pullFromPcToFile(id, source.fullPath, source.sizeBytes, dest, config, activePc, activeA8)
                         }
-                        dest
+                        if (isSafDest) {
+                            val safUri = writeFileToSafTree(Uri.parse(resolvedTargetDir), source.name, dest)
+                            finalTargetPath = safUri.toString()
+                            finalSafUri = safUri.toString()
+                        }
+                        if (isSafDest && onComplete == null) null else dest
                     }
                     source.node == NodeId.PC && targetNode == NodeId.A8 -> {
                         transferPcToA8Direct(id, source.fullPath, targetPath, config, activePc, activeA8)
@@ -547,8 +601,10 @@ class FileTransferManager(
                 updateTask(id) {
                     it.copy(
                         status = TransferStatus.COMPLETED,
+                        targetPath = finalTargetPath,
+                        safUriString = finalSafUri ?: it.safUriString,
                         transferredBytes = if (it.totalBytes > 0) it.totalBytes else it.transferredBytes,
-                        message = "Done → $targetPath"
+                        message = if (isSafDest) "Saved to SAF folder" else "Done → $finalTargetPath"
                     )
                 }
                 onComplete?.invoke(pulledLocal)
@@ -558,6 +614,9 @@ class FileTransferManager(
             } catch (e: Exception) {
                 updateTask(id) { it.copy(status = TransferStatus.FAILED, message = e.message ?: "Transfer failed") }
             } finally {
+                if (isSafDest && onComplete == null) {
+                    stagedTemp?.delete()
+                }
                 activeJobs.remove(id)
             }
         }
@@ -1107,11 +1166,20 @@ class FileTransferManager(
         }
     }
 
-    // ─── Android Outgoing FileProvider Share / Open With ─────────────────────
+    // ─── Android Outgoing FileProvider / SAF Share & Open ────────────────────
 
     fun shareLocalFile(file: File, chooserTitle: String = "Share from RingHub") {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val mime = guessMime(file.name)
+        shareLocalUri(uri, file.name, chooserTitle)
+    }
+
+    fun openLocalFile(file: File) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        openLocalUri(uri, file.name)
+    }
+
+    fun shareLocalUri(uri: Uri, name: String, chooserTitle: String = "Share from RingHub") {
+        val mime = guessMime(name)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
@@ -1123,9 +1191,8 @@ class FileTransferManager(
         context.startActivity(chooser)
     }
 
-    fun openLocalFile(file: File) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val mime = guessMime(file.name)
+    fun openLocalUri(uri: Uri, name: String) {
+        val mime = guessMime(name)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1134,6 +1201,33 @@ class FileTransferManager(
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
+
+    private fun writeFileToSafTree(treeOrDocUri: Uri, fileName: String, sourceFile: File): Uri {
+        val parentUri = if (DocumentsContract.isDocumentUri(context, treeOrDocUri)) {
+            treeOrDocUri
+        } else {
+            DocumentsContract.buildDocumentUriUsingTree(
+                treeOrDocUri,
+                DocumentsContract.getTreeDocumentId(treeOrDocUri)
+            )
+        }
+        val mime = guessMime(fileName).let { if (it == "*/*") "application/octet-stream" else it }
+        val existingUri = runCatching {
+            listSafDirectory(treeOrDocUri).firstOrNull { !it.isDirectory && it.name == fileName }?.fullPath?.let(Uri::parse)
+        }.getOrNull()
+        val destUri = existingUri
+            ?: DocumentsContract.createDocument(context.contentResolver, parentUri, mime, fileName)
+            ?: throw IllegalStateException("Unable to create document '$fileName' in SAF folder")
+        val out = context.contentResolver.openOutputStream(destUri, "wt")
+            ?: context.contentResolver.openOutputStream(destUri, "w")
+            ?: throw IllegalStateException("Unable to write SAF output stream")
+        out.use { output ->
+            FileInputStream(sourceFile).use { input ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        }
+        return destUri
+    }
 
     private fun openS23Input(entry: FileEntry): InputStream {
         return if (entry.isSaf) {
@@ -1188,6 +1282,7 @@ class FileTransferManager(
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
     companion object {
+        const val APP_DOWNLOADS_ALIAS = "app://downloads"
         fun shellQuote(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
     }
 }

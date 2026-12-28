@@ -278,6 +278,11 @@ fun RingDashboardScreen(
                     if (state.a8Health.adbS23Connected) "CONNECTED :${config.s23AdbPort}" else "DISCONNECTED / UNKNOWN",
                     valueColor = if (state.a8Health.adbS23Connected) EmeraldOnline else AmberPivot
                 )
+                KeyValueMonoRow(
+                    "Storage",
+                    if (state.s23Info.safTreeUri != null) "SAF Tree Linked + App Downloads" else "Scoped App Downloads",
+                    valueColor = if (state.s23Info.safTreeUri != null) EmeraldOnline else CyanLink
+                )
             }
         }
 

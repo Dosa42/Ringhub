@@ -191,6 +191,40 @@ fun AgentPane(
             }
         }
 
+        // Firebase App Check Diagnostics Banner when GEMINI needs attention
+        if (state.selectedBackend == AgentBackend.GEMINI && (!state.appCheck.configured || state.appCheck.isPlaceholderFirebase)) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gemini_appcheck_banner"),
+                shape = RoundedCornerShape(12.dp),
+                color = AmberPivot.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, AmberPivot.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusDot(AmberPivot, size = 7.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Firebase App Check • ${state.appCheck.mode}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = AmberPivot
+                        )
+                        Text(
+                            text = state.appCheck.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
         // NVIDIA NIM Model Selector & Key Status Banner
         if (state.selectedBackend == AgentBackend.NVIDIA) {
             val accent = if (state.nvidiaKeyConfigured) EmeraldOnline else AmberPivot
@@ -223,9 +257,9 @@ fun AgentPane(
                                 )
                                 Text(
                                     text = when {
-                                        !state.nvidiaKeyConfigured -> "Set NVIDIA_API_KEY in AI Studio Secrets panel"
+                                        !state.nvidiaKeyConfigured -> "Set NVIDIA API key in Routes & Settings (or AI Studio Secrets)"
                                         state.nvidiaModelsError != null -> state.nvidiaModelsError
-                                        else -> state.selectedNvidiaModel
+                                        else -> "${state.selectedNvidiaModel} • ${state.nvidiaKeySourceLabel}"
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -234,25 +268,43 @@ fun AgentPane(
                                 )
                             }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = onRefreshNvidiaModels,
-                                enabled = state.nvidiaKeyConfigured && !state.loadingNvidiaModels,
-                                modifier = Modifier.testTag("nvidia_refresh_models_button")
-                            ) {
-                                if (state.loadingNvidiaModels) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = accent
-                                    )
-                                } else {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (!state.nvidiaKeyConfigured) {
+                                OutlinedButton(
+                                    onClick = onOpenRoutesSettings,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("nvidia_setup_button")
+                                ) {
                                     Icon(
-                                        Icons.Rounded.Refresh,
-                                        contentDescription = "Fetch live NVIDIA models",
+                                        Icons.Rounded.Settings,
+                                        contentDescription = null,
                                         tint = accent,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Setup", style = MaterialTheme.typography.labelSmall, color = accent)
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = onRefreshNvidiaModels,
+                                    enabled = !state.loadingNvidiaModels,
+                                    modifier = Modifier.testTag("nvidia_refresh_models_button")
+                                ) {
+                                    if (state.loadingNvidiaModels) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = accent
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Rounded.Refresh,
+                                            contentDescription = "Fetch live NVIDIA models",
+                                            tint = accent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                             Box {
@@ -384,7 +436,7 @@ fun AgentPane(
                             if (creds != null) {
                                 IconButton(
                                     onClick = onRefreshClaudeOAuth,
-                                    enabled = !oauth.isRefreshing,
+                                    enabled = creds.canAutoRefresh && !oauth.isRefreshing,
                                     modifier = Modifier.testTag("claude_oauth_refresh_button")
                                 ) {
                                     if (oauth.isRefreshing) {
@@ -396,8 +448,12 @@ fun AgentPane(
                                     } else {
                                         Icon(
                                             Icons.Rounded.Refresh,
-                                            contentDescription = "Refresh Claude OAuth token",
-                                            tint = accent,
+                                            contentDescription = if (creds.canAutoRefresh) {
+                                                "Refresh Claude OAuth token"
+                                            } else {
+                                                "No refresh token in session"
+                                            },
+                                            tint = if (creds.canAutoRefresh) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }

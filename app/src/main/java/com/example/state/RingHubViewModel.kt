@@ -6,7 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.data.ai.AppCheckDiagnostics
+import com.example.data.ai.AppCheckStatusHolder
 import com.example.data.ai.RingContextSnapshot
+import com.example.data.transfer.FileTransferManager
 import com.example.data.model.A8HealthSnapshot
 import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
@@ -43,6 +46,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -53,7 +57,7 @@ import java.util.UUID
 data class FileBrowserState(
     val currentNode: NodeId = NodeId.S23,
     val paths: Map<NodeId, String> = mapOf(
-        NodeId.S23 to "/sdcard/Download",
+        NodeId.S23 to FileTransferManager.APP_DOWNLOADS_ALIAS,
         NodeId.PC to "/home/dosa",
         NodeId.A8 to "/root"
     ),
@@ -82,10 +86,13 @@ data class AgentUiState(
     val claudeOAuth: ClaudeOAuthStatus = ClaudeOAuthStatus(),
     val selectedClaudeModel: String = DEFAULT_CLAUDE_API_MODEL,
     val nvidiaKeyConfigured: Boolean = false,
+    val hasSecretsNvidiaFallback: Boolean = false,
+    val nvidiaKeySourceLabel: String = "Not configured",
     val nvidiaModels: List<String> = DEFAULT_NVIDIA_MODELS,
     val selectedNvidiaModel: String = DEFAULT_NVIDIA_MODEL,
     val loadingNvidiaModels: Boolean = false,
     val nvidiaModelsError: String? = null,
+    val appCheck: AppCheckDiagnostics = AppCheckStatusHolder.current,
     val askSheetVisible: Boolean = false,
     val askSheetSeed: String = ""
 )
@@ -134,6 +141,9 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     val anthropicApiKey: StateFlow<String> = container.configStore.anthropicApiKeyFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
+    val nvidiaApiKey: StateFlow<String> = container.configStore.nvidiaApiKeyFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
     val macros: StateFlow<List<MacroEntity>> = container.macroRepository.allMacros
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -169,11 +179,15 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     private var activeAgentJob: Job? = null
 
     init {
+        val secretsNvidiaAvailable = container.agentEngine.hasBuildConfigNvidiaKey()
         _agent.update {
             it.copy(
-                nvidiaKeyConfigured = container.agentEngine.isNvidiaKeyConfigured(),
+                hasSecretsNvidiaFallback = secretsNvidiaAvailable,
+                nvidiaKeyConfigured = container.agentEngine.isNvidiaKeyConfigured("", config.value.allowBuildConfigSecretsFallback),
+                nvidiaKeySourceLabel = resolveNvidiaKeySourceLabel("", secretsNvidiaAvailable, config.value.allowBuildConfigSecretsFallback),
+                appCheck = AppCheckStatusHolder.current,
                 claudeOAuth = it.claudeOAuth.copy(
-                    hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback()
+                    hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback() && config.value.allowBuildConfigSecretsFallback
                 )
             )
         }
@@ -187,21 +201,31 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                     it.copy(
                         claudeOAuth = it.claudeOAuth.copy(
                             credentials = creds,
-                            hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback()
+                            hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback() && config.value.allowBuildConfigSecretsFallback
                         )
                     )
                 }
             }
         }
         viewModelScope.launch {
-            config.collectLatest { cfg ->
+            combine(config, nvidiaApiKey) { cfg, runtimeNvKey -> cfg to runtimeNvKey }.collectLatest { (cfg, runtimeNvKey) ->
+                val secretsAvail = container.agentEngine.hasBuildConfigNvidiaKey()
+                val nvConfigured = container.agentEngine.isNvidiaKeyConfigured(runtimeNvKey, cfg.allowBuildConfigSecretsFallback)
+                val nvSource = resolveNvidiaKeySourceLabel(runtimeNvKey, secretsAvail, cfg.allowBuildConfigSecretsFallback)
                 _agent.update {
                     val mergedModels = if (cfg.nvidiaModelId in it.nvidiaModels) it.nvidiaModels else listOf(cfg.nvidiaModelId) + it.nvidiaModels
                     it.copy(
                         selectedBackend = cfg.preferredAgentBackend,
                         selectedNvidiaModel = cfg.nvidiaModelId,
                         selectedClaudeModel = cfg.claudeApiModelId,
-                        nvidiaModels = mergedModels
+                        nvidiaModels = mergedModels,
+                        hasSecretsNvidiaFallback = secretsAvail,
+                        nvidiaKeyConfigured = nvConfigured,
+                        nvidiaKeySourceLabel = nvSource,
+                        appCheck = AppCheckStatusHolder.current,
+                        claudeOAuth = it.claudeOAuth.copy(
+                            hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback() && cfg.allowBuildConfigSecretsFallback
+                        )
                     )
                 }
             }
@@ -433,7 +457,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         val node = _files.value.currentNode
         val cur = _files.value.paths[node] ?: defaultPathFor(node)
         if (cur.startsWith("content://")) {
-            loadDirectory(NodeId.S23, "/sdcard/Download")
+            loadDirectory(NodeId.S23, FileTransferManager.APP_DOWNLOADS_ALIAS)
             return
         }
         val parent = cur.trimEnd('/').substringBeforeLast('/', "/").ifBlank { "/" }
@@ -578,14 +602,19 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun pullAndShare(entry: FileEntry, openInstead: Boolean = false) {
-        if (entry.node == NodeId.S23 && !entry.isSaf) {
-            val f = File(entry.fullPath)
-            if (openInstead) container.transferManager.openLocalFile(f)
-            else container.transferManager.shareLocalFile(f)
+        if (entry.node == NodeId.S23) {
+            if (entry.isSaf) {
+                val uri = Uri.parse(entry.fullPath)
+                if (openInstead) container.transferManager.openLocalUri(uri, entry.name)
+                else container.transferManager.shareLocalUri(uri, entry.name)
+            } else {
+                val f = File(entry.fullPath)
+                if (openInstead) container.transferManager.openLocalFile(f)
+                else container.transferManager.shareLocalFile(f)
+            }
             return
         }
-        val cacheDir = File(System.getProperty("java.io.tmpdir") ?: config.value.defaultS23DownloadDir)
-        val destDir = config.value.defaultS23DownloadDir.ifBlank { cacheDir.absolutePath }
+        val destDir = container.transferManager.appDownloadsDir().absolutePath
         container.transferManager.startTransfer(
             source = entry,
             targetNode = NodeId.S23,
@@ -628,7 +657,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private fun defaultPathFor(node: NodeId): String = when (node) {
-        NodeId.S23 -> "/sdcard/Download"
+        NodeId.S23 -> safTreeUri.value ?: FileTransferManager.APP_DOWNLOADS_ALIAS
         NodeId.PC -> "/home/dosa"
         NodeId.A8 -> "/root"
     }
@@ -768,7 +797,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     // ─── AI Agent (Gemini + Claude Code + Claude API) ───────────────────────
 
     fun openAskRingSheet(seedPrompt: String = "") {
-        _agent.update { it.copy(askSheetVisible = true, askSheetSeed = seedPrompt) }
+        _agent.update { it.copy(askSheetVisible = true, askSheetSeed = seedPrompt, appCheck = AppCheckStatusHolder.current) }
         if (!_agent.value.claudeAuth.checked && _agent.value.selectedBackend == AgentBackend.CLAUDE_CODE) {
             refreshClaudeAuth()
         }
@@ -782,7 +811,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun selectAgentBackend(backend: AgentBackend) {
-        _agent.update { it.copy(selectedBackend = backend) }
+        _agent.update { it.copy(selectedBackend = backend, appCheck = AppCheckStatusHolder.current) }
         viewModelScope.launch {
             container.configStore.updateConfig { it.copy(preferredAgentBackend = backend) }
         }
@@ -808,7 +837,10 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     fun refreshNvidiaModels() {
         viewModelScope.launch {
             _agent.update { it.copy(loadingNvidiaModels = true, nvidiaModelsError = null) }
-            val res = container.agentEngine.fetchNvidiaModels()
+            val res = container.agentEngine.fetchNvidiaModels(
+                runtimeKey = nvidiaApiKey.value,
+                allowBuildConfigFallback = config.value.allowBuildConfigSecretsFallback
+            )
             res.fold(
                 onSuccess = { models ->
                     _agent.update { st ->
@@ -1009,6 +1041,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                     history = priorHistory,
                     ctx = ctx,
                     anthropicApiKey = anthropicApiKey.value,
+                    runtimeNvidiaApiKey = nvidiaApiKey.value,
                     nvidiaModelId = _agent.value.selectedNvidiaModel,
                     claudeApiModelId = _agent.value.selectedClaudeModel,
                     onStepUpdate = { steps ->
@@ -1321,6 +1354,24 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
             container.configStore.saveAnthropicApiKey(key)
             postToast(if (key.isBlank()) "Cleared Anthropic key" else "Saved Anthropic API key")
         }
+    }
+
+    fun saveNvidiaApiKey(key: String) {
+        viewModelScope.launch {
+            container.configStore.saveNvidiaApiKey(key)
+            postToast(if (key.isBlank()) "Cleared runtime NVIDIA key" else "Saved runtime NVIDIA API key")
+        }
+    }
+
+    private fun resolveNvidiaKeySourceLabel(
+        runtimeKey: String,
+        secretsAvailable: Boolean,
+        allowBuildConfigFallback: Boolean
+    ): String = when {
+        runtimeKey.isNotBlank() -> "Runtime Key (Device)"
+        secretsAvailable && allowBuildConfigFallback -> "AI Studio Secrets (APK BuildConfig)"
+        secretsAvailable -> "Blocked (BuildConfig fallback off)"
+        else -> "Not configured"
     }
 
     fun moveRoutePriority(node: NodeId, routeId: String, delta: Int) {

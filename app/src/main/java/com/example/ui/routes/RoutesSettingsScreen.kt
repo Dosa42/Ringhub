@@ -65,7 +65,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.AppCheckDiagnostics
 import com.example.data.model.AgentBackend
+import com.example.data.model.ClaudeAuthPreference
 import com.example.data.model.ClaudeOAuthStatus
 import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.data.model.NodeId
@@ -89,12 +91,16 @@ import kotlinx.coroutines.withContext
 fun RoutesSettingsScreen(
     config: RingConfig,
     anthropicApiKey: String,
+    nvidiaApiKey: String,
     claudeOAuth: ClaudeOAuthStatus,
     nvidiaKeyConfigured: Boolean,
+    nvidiaKeySourceLabel: String,
     nvidiaModels: List<String>,
     loadingNvidiaModels: Boolean,
+    appCheckDiagnostics: AppCheckDiagnostics,
     onUpdateConfig: ((RingConfig) -> RingConfig) -> Unit,
     onSaveAnthropicApiKey: (String) -> Unit,
+    onSaveNvidiaApiKey: (String) -> Unit,
     onSelectClaudeModel: (String) -> Unit,
     onImportClaudeOAuthJson: (String) -> Unit,
     onReloadClaudeOAuthFromSecrets: () -> Unit,
@@ -151,6 +157,9 @@ fun RoutesSettingsScreen(
     var claudeWorkDir by remember(config.claudeWorkDir) { mutableStateOf(config.claudeWorkDir) }
     var anthropicKeyDraft by remember(anthropicApiKey) { mutableStateOf(anthropicApiKey) }
     var showAnthropicKey by remember { mutableStateOf(false) }
+    var nvidiaKeyDraft by remember(nvidiaApiKey) { mutableStateOf(nvidiaApiKey) }
+    var showNvidiaKey by remember { mutableStateOf(false) }
+    var anthropicBaseDraft by remember(config.anthropicApiBaseUrl) { mutableStateOf(config.anthropicApiBaseUrl) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -211,7 +220,7 @@ fun RoutesSettingsScreen(
                             color = if (nvidiaKeyConfigured) EmeraldOnline else AmberPivot
                         )
                         Text(
-                            if (nvidiaKeyConfigured) "NVIDIA_API_KEY loaded from AI Studio Secrets" else "Add NVIDIA_API_KEY in AI Studio Secrets panel",
+                            "Key source: $nvidiaKeySourceLabel",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -242,6 +251,43 @@ fun RoutesSettingsScreen(
                         )
                     }
                 }
+                OutlinedTextField(
+                    value = nvidiaKeyDraft,
+                    onValueChange = { nvidiaKeyDraft = it },
+                    label = { Text("Runtime NVIDIA NIM API Key (on-device)") },
+                    placeholder = { Text("nvapi-...") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    visualTransformation = if (showNvidiaKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showNvidiaKey = !showNvidiaKey }) {
+                            Icon(
+                                imageVector = if (showNvidiaKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showNvidiaKey) "Hide NVIDIA key" else "Show NVIDIA key"
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_nvidia_key_input")
+                )
+                Button(
+                    onClick = { onSaveNvidiaApiKey(nvidiaKeyDraft) },
+                    modifier = Modifier.fillMaxWidth().testTag("save_nvidia_key_button")
+                ) {
+                    Text(if (nvidiaKeyDraft.isBlank() && nvidiaApiKey.isNotBlank()) "Clear Runtime NVIDIA Key" else "Save NVIDIA Key")
+                }
+                SettingSwitchRow(
+                    title = "Allow APK-Baked Secrets Fallback",
+                    subtitle = "Disable to require explicit device-local NVIDIA / Claude keys instead of BuildConfig",
+                    checked = config.allowBuildConfigSecretsFallback,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(allowBuildConfigSecretsFallback = v) } }
+                )
+                Text(
+                    text = "Gemini App Check (${appCheckDiagnostics.mode}): ${appCheckDiagnostics.detail}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (appCheckDiagnostics.configured && !appCheckDiagnostics.isPlaceholderFirebase) EmeraldOnline else AmberPivot
+                )
                 // Claude Max OAuth Session Card
                 val oauthCreds = claudeOAuth.credentials
                 val oauthAccent = when {
@@ -355,7 +401,7 @@ fun RoutesSettingsScreen(
                             if (oauthCreds != null) {
                                 OutlinedButton(
                                     onClick = onRefreshClaudeOAuthToken,
-                                    enabled = !claudeOAuth.isRefreshing,
+                                    enabled = oauthCreds.canAutoRefresh && !claudeOAuth.isRefreshing,
                                     modifier = Modifier.testTag("settings_refresh_claude_oauth_button")
                                 ) {
                                     if (claudeOAuth.isRefreshing) {
@@ -364,7 +410,10 @@ fun RoutesSettingsScreen(
                                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                                     }
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Refresh Token", style = MaterialTheme.typography.labelSmall)
+                                    Text(
+                                        if (oauthCreds.canAutoRefresh) "Refresh Token" else "No Refresh Token",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = onSyncClaudeOAuthToPc,
@@ -401,6 +450,37 @@ fun RoutesSettingsScreen(
                             }
                         }
 
+                        if (oauthCreds != null && !oauthCreds.canAutoRefresh) {
+                            Text(
+                                text = "Access-token-only session imported (no refreshToken). Import full ~/.claude/.credentials.json to enable auto-refresh.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberPivot
+                            )
+                        }
+
+                        Text(
+                            "Claude Auth Mode (${config.claudeAuthPreference.label})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ClaudeAuthPreference.entries.forEach { pref ->
+                                FilterChip(
+                                    selected = config.claudeAuthPreference == pref,
+                                    onClick = { onUpdateConfig { it.copy(claudeAuthPreference = pref) } },
+                                    label = {
+                                        Text(pref.label, style = MaterialTheme.typography.labelSmall)
+                                    },
+                                    modifier = Modifier.testTag("settings_claude_auth_${pref.name.lowercase()}")
+                                )
+                            }
+                        }
+
                         Text(
                             "Claude API Model (${config.claudeApiModelId})",
                             style = MaterialTheme.typography.labelSmall,
@@ -429,6 +509,30 @@ fun RoutesSettingsScreen(
                     }
                 }
 
+                SettingSwitchRow(
+                    title = "Claude OAuth CLI Headers",
+                    subtitle = "Send claude-cli / oauth-2025-04-20 headers with Bearer tokens (disable for standard gateways)",
+                    checked = config.claudeCliHeadersEnabled,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(claudeCliHeadersEnabled = v) } }
+                )
+                SettingSwitchRow(
+                    title = "Claude CLI Auto-Approve Flags",
+                    subtitle = "Pass --dangerously-skip-permissions on omarchy headless CLI runs",
+                    checked = config.claudeSkipPermissions,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(claudeSkipPermissions = v) } }
+                )
+
+                OutlinedTextField(
+                    value = anthropicBaseDraft,
+                    onValueChange = { anthropicBaseDraft = it },
+                    label = { Text("Anthropic / Proxy API Base URL") },
+                    placeholder = { Text("https://api.anthropic.com") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_anthropic_base_url_input")
+                )
                 OutlinedTextField(
                     value = claudeWorkDir,
                     onValueChange = { claudeWorkDir = it },
@@ -463,11 +567,16 @@ fun RoutesSettingsScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            onUpdateConfig { it.copy(claudeWorkDir = claudeWorkDir.trim().ifBlank { "/home/dosa" }) }
+                            onUpdateConfig {
+                                it.copy(
+                                    claudeWorkDir = claudeWorkDir.trim().ifBlank { "/home/dosa" },
+                                    anthropicApiBaseUrl = anthropicBaseDraft.trim().ifBlank { "https://api.anthropic.com" }
+                                )
+                            }
                         },
                         modifier = Modifier.weight(1f).testTag("save_claude_workdir_button")
                     ) {
-                        Text("Save WorkDir")
+                        Text("Save Claude Paths")
                     }
                     Button(
                         onClick = { onSaveAnthropicApiKey(anthropicKeyDraft) },
@@ -603,7 +712,8 @@ fun RoutesSettingsScreen(
                 OutlinedTextField(
                     value = dlS23,
                     onValueChange = { dlS23 = it },
-                    label = { Text("Default S23 Download Folder") },
+                    label = { Text("Default S23 Folder (app://downloads or SAF URI)") },
+                    placeholder = { Text("app://downloads") },
                     textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true

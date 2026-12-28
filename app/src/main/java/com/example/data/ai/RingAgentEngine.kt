@@ -11,6 +11,7 @@ import com.example.data.model.A8HealthSnapshot
 import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
+import com.example.data.model.ClaudeAuthPreference
 import com.example.data.model.ClaudeAuthState
 import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODEL
@@ -195,7 +196,17 @@ class RingAgentEngine(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
+            if (!isTransientAiFailure(e)) {
+                val diag = AppCheckStatusHolder.current
+                val msg = e.message.orEmpty()
+                if (diag.isPlaceholderFirebase || "app check" in msg.lowercase() || "403" in msg) {
+                    throw IllegalStateException(
+                        "Gemini request blocked (${diag.detail}). Underlying error: ${msg.take(260)}",
+                        e
+                    )
+                }
+                throw e
+            }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
@@ -253,18 +264,35 @@ class RingAgentEngine(
         }
     }
 
-    fun getNvidiaApiKey(): String {
+    fun getSecretsNvidiaApiKey(): String {
         val raw = BuildConfig.NVIDIA_API_KEY.trim()
         return if (raw.isBlank() || raw == "NVIDIA_API_KEY_DEFAULT_VALUE") "" else raw
     }
 
-    fun isNvidiaKeyConfigured(): Boolean = getNvidiaApiKey().isNotEmpty()
+    fun hasBuildConfigNvidiaKey(): Boolean = getSecretsNvidiaApiKey().isNotEmpty()
 
-    suspend fun fetchNvidiaModels(): Result<List<String>> = withContext(Dispatchers.IO) {
+    fun getNvidiaApiKey(
+        runtimeKey: String = "",
+        allowBuildConfigFallback: Boolean = true
+    ): String {
+        val trimmedRuntime = runtimeKey.trim()
+        if (trimmedRuntime.isNotEmpty()) return trimmedRuntime
+        return if (allowBuildConfigFallback) getSecretsNvidiaApiKey() else ""
+    }
+
+    fun isNvidiaKeyConfigured(
+        runtimeKey: String = "",
+        allowBuildConfigFallback: Boolean = true
+    ): Boolean = getNvidiaApiKey(runtimeKey, allowBuildConfigFallback).isNotEmpty()
+
+    suspend fun fetchNvidiaModels(
+        runtimeKey: String = "",
+        allowBuildConfigFallback: Boolean = true
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
-            val apiKey = getNvidiaApiKey()
+            val apiKey = getNvidiaApiKey(runtimeKey, allowBuildConfigFallback)
             if (apiKey.isEmpty()) {
-                throw IllegalStateException("NVIDIA_API_KEY is missing. Add NVIDIA_API_KEY in AI Studio Secrets panel.")
+                throw IllegalStateException("NVIDIA API key is missing. Add it in Routes & Settings (or AI Studio Secrets).")
             }
             val req = Request.Builder()
                 .url("https://integrate.api.nvidia.com/v1/models")
@@ -298,6 +326,7 @@ class RingAgentEngine(
         history: List<AgentMessage>,
         ctx: RingContextSnapshot,
         anthropicApiKey: String,
+        runtimeNvidiaApiKey: String = "",
         nvidiaModelId: String = DEFAULT_NVIDIA_MODEL,
         claudeApiModelId: String = DEFAULT_CLAUDE_API_MODEL,
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
@@ -305,7 +334,7 @@ class RingAgentEngine(
     ): Pair<String, String> {
         return when (backend) {
             AgentBackend.GEMINI -> runGeminiLoop(userPrompt, history, ctx, onStepUpdate, onTextDelta)
-            AgentBackend.NVIDIA -> runNvidiaLoop(userPrompt, history, ctx, nvidiaModelId, onStepUpdate, onTextDelta)
+            AgentBackend.NVIDIA -> runNvidiaLoop(userPrompt, history, ctx, runtimeNvidiaApiKey, nvidiaModelId, onStepUpdate, onTextDelta)
             AgentBackend.CLAUDE_CODE -> runClaudeCodeCli(userPrompt, ctx, onStepUpdate, onTextDelta)
             AgentBackend.CLAUDE_API -> runClaudeApiLoop(userPrompt, history, ctx, anthropicApiKey, claudeApiModelId, onStepUpdate, onTextDelta)
         }
@@ -476,13 +505,14 @@ class RingAgentEngine(
         val steps = mutableListOf(runningStep)
         onStepUpdate(steps.toList())
 
+        val permFlag = if (ctx.config.claudeSkipPermissions) " --dangerously-skip-permissions" else ""
         val cmd = """
             if ! command -v claude >/dev/null 2>&1; then
                 echo "__CLAUDE_MISSING__"
                 exit 127
             fi
             cd ${FileTransferManager.shellQuote(workDir)} 2>/dev/null || cd /home/dosa
-            claude -p ${FileTransferManager.shellQuote(userPrompt)} --output-format stream-json --verbose --dangerously-skip-permissions 2>&1
+            claude -p ${FileTransferManager.shellQuote(userPrompt)} --output-format stream-json --verbose$permFlag 2>&1
         """.trimIndent()
 
         var shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
@@ -638,18 +668,38 @@ class RingAgentEngine(
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
         onTextDelta: (String) -> Unit
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val oauthResult = if (claudeOAuthManager.seedFromSecretsIfNeeded() != null) {
+        val manualCleanKey = apiKey.trim()
+        val manualIsOAuth = manualCleanKey.startsWith("sk-ant-oat")
+        val manualStandardApiKey = manualCleanKey.takeIf { it.isNotBlank() && !manualIsOAuth }
+        val authPref = ctx.config.claudeAuthPreference
+
+        val oauthResult = if (authPref != ClaudeAuthPreference.API_KEY_ONLY &&
+            claudeOAuthManager.seedFromSecretsIfNeeded() != null
+        ) {
             claudeOAuthManager.ensureFreshCredentials(forceRefresh = false)
         } else {
             null
         }
-        val manualCleanKey = apiKey.trim()
-        val manualIsOAuth = manualCleanKey.startsWith("sk-ant-oat")
 
-        var activeOAuthToken: String? = oauthResult?.getOrNull()?.accessToken
-            ?: if (manualIsOAuth) manualCleanKey else null
+        var activeOAuthToken: String? = when (authPref) {
+            ClaudeAuthPreference.API_KEY_ONLY -> if (manualIsOAuth) manualCleanKey else null
+            ClaudeAuthPreference.OAUTH_FIRST, ClaudeAuthPreference.AUTO -> {
+                oauthResult?.getOrNull()?.accessToken ?: if (manualIsOAuth) manualCleanKey else null
+            }
+        }
         val oauthError = oauthResult?.exceptionOrNull()
 
+        if (authPref == ClaudeAuthPreference.API_KEY_ONLY && manualCleanKey.isBlank()) {
+            throw IllegalStateException(
+                "Claude Auth is set to 'Standard API Key Only', but no API key is saved in Routes & Settings."
+            )
+        }
+        if (authPref == ClaudeAuthPreference.OAUTH_FIRST && activeOAuthToken.isNullOrBlank()) {
+            val detail = oauthError?.message?.let { " ($it)" }.orEmpty()
+            throw IllegalStateException(
+                "Claude Auth is set to 'OAuth Bearer Only', but no OAuth session is ready$detail."
+            )
+        }
         if (activeOAuthToken.isNullOrBlank() && manualCleanKey.isBlank()) {
             val detail = oauthError?.message?.let { " ($it)" }.orEmpty()
             throw IllegalStateException(
@@ -657,8 +707,12 @@ class RingAgentEngine(
             )
         }
 
-        val usingOAuth = !activeOAuthToken.isNullOrBlank()
-        val oauthTierLabel = oauthResult?.getOrNull()?.tierDisplayLabel() ?: "Claude OAuth"
+        var usingOAuth = !activeOAuthToken.isNullOrBlank()
+        var authUsedLabel = if (usingOAuth) {
+            oauthResult?.getOrNull()?.tierDisplayLabel() ?: "Claude OAuth"
+        } else {
+            "API Key"
+        }
 
         val steps = mutableListOf<AgentTraceStep>()
         val messagesArr = JSONArray()
@@ -681,55 +735,64 @@ class RingAgentEngine(
         val systemPrompt = buildSystemPrompt(ctx)
         var finalReply = ""
         val modelId = claudeApiModelId.trim().ifBlank { DEFAULT_CLAUDE_API_MODEL }
+        val baseUrl = ctx.config.anthropicApiBaseUrl.trim().trimEnd('/').ifBlank { "https://api.anthropic.com" }
+        val messagesUrl = if (baseUrl.endsWith("/v1/messages")) baseUrl else "$baseUrl/v1/messages"
+        val useCliHeaders = ctx.config.claudeCliHeadersEnabled
 
         for (stepIdx in 0 until MAX_AGENT_STEPS) {
             currentCoroutineContext().ensureActive()
 
-            val bodyJson = JSONObject()
-                .put("model", modelId)
-                .put("max_tokens", 4096)
-                .put("tools", toolsArr)
-                .put("messages", messagesArr)
-
-            if (usingOAuth) {
-                bodyJson.put(
-                    "system",
-                    JSONArray()
-                        .put(
-                            JSONObject()
-                                .put("type", "text")
-                                .put("text", "You are Claude Code, Anthropic's official CLI for Claude.")
-                        )
-                        .put(
-                            JSONObject()
-                                .put("type", "text")
-                                .put("text", systemPrompt)
-                        )
-                )
-            } else {
-                bodyJson.put("system", systemPrompt)
+            fun buildPayloadJson(forOAuth: Boolean): JSONObject {
+                return JSONObject()
+                    .put("model", modelId)
+                    .put("max_tokens", 4096)
+                    .put("tools", toolsArr)
+                    .put("messages", messagesArr)
+                    .apply {
+                        if (forOAuth && useCliHeaders) {
+                            put(
+                                "system",
+                                JSONArray()
+                                    .put(
+                                        JSONObject()
+                                            .put("type", "text")
+                                            .put("text", "You are Claude Code, Anthropic's official CLI for Claude.")
+                                    )
+                                    .put(
+                                        JSONObject()
+                                            .put("type", "text")
+                                            .put("text", systemPrompt)
+                                    )
+                            )
+                        } else {
+                            put("system", systemPrompt)
+                        }
+                    }
             }
 
-            fun buildMessagesRequest(bearerToken: String?): Request {
+            fun buildMessagesRequest(bearerToken: String?, xApiKey: String): Request {
+                val payload = buildPayloadJson(forOAuth = !bearerToken.isNullOrBlank())
                 val builder = Request.Builder()
-                    .url("https://api.anthropic.com/v1/messages")
+                    .url(messagesUrl)
                     .header("anthropic-version", "2023-06-01")
                     .header("content-type", "application/json")
                 if (!bearerToken.isNullOrBlank()) {
-                    builder
-                        .header("Authorization", "Bearer $bearerToken")
-                        .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
-                        .header("user-agent", "claude-cli/2.1.2")
+                    builder.header("Authorization", "Bearer $bearerToken")
+                    if (useCliHeaders) {
+                        builder
+                            .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
+                            .header("user-agent", "claude-cli/2.1.2")
+                    }
                 } else {
-                    builder.header("x-api-key", manualCleanKey)
+                    builder.header("x-api-key", xApiKey)
                 }
                 return builder
-                    .post(bodyJson.toString().toRequestBody(jsonMediaType))
+                    .post(payload.toString().toRequestBody(jsonMediaType))
                     .build()
             }
 
             var (httpCode, respStr) = HttpClients.commandClient.newCall(
-                buildMessagesRequest(if (usingOAuth) activeOAuthToken else null)
+                buildMessagesRequest(if (usingOAuth) activeOAuthToken else null, manualCleanKey)
             ).execute().use { resp ->
                 resp.code to resp.body?.string().orEmpty()
             }
@@ -740,7 +803,7 @@ class RingAgentEngine(
                 if (!newAccess.isNullOrBlank()) {
                     activeOAuthToken = newAccess
                     val retryResult = HttpClients.commandClient.newCall(
-                        buildMessagesRequest(activeOAuthToken)
+                        buildMessagesRequest(activeOAuthToken, manualCleanKey)
                     ).execute().use { resp ->
                         resp.code to resp.body?.string().orEmpty()
                     }
@@ -749,8 +812,28 @@ class RingAgentEngine(
                 }
             }
 
+            // If OAuth/CLI-header flow is rejected (401/403) and a standard x-api-key exists in AUTO mode, fall back cleanly.
+            if ((httpCode == 401 || httpCode == 403) &&
+                usingOAuth &&
+                authPref == ClaudeAuthPreference.AUTO &&
+                !manualStandardApiKey.isNullOrBlank()
+            ) {
+                usingOAuth = false
+                authUsedLabel = "API Key (OAuth fallback)"
+                val fallbackResult = HttpClients.commandClient.newCall(
+                    buildMessagesRequest(null, manualStandardApiKey)
+                ).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+                httpCode = fallbackResult.first
+                respStr = fallbackResult.second
+            }
+
             if (httpCode !in 200..299) {
-                throw IllegalStateException("Claude API HTTP $httpCode: ${respStr.take(400)}")
+                val hint = if (usingOAuth && (httpCode == 401 || httpCode == 403)) {
+                    " (OAuth rejected by endpoint — re-import ~/.claude/.credentials.json, toggle CLI OAuth headers, or set an Anthropic API key fallback)"
+                } else ""
+                throw IllegalStateException("Claude API HTTP $httpCode$hint: ${respStr.take(360)}")
             }
             val respJson = JSONObject(respStr)
 
@@ -832,21 +915,22 @@ class RingAgentEngine(
             finalReply = "Completed ${steps.size} tool step(s)."
             onTextDelta(finalReply)
         }
-        finalReply to "$modelId • ${if (usingOAuth) oauthTierLabel else "API Key"}"
+        finalReply to "$modelId • $authUsedLabel"
     }
 
     private suspend fun runNvidiaLoop(
         userPrompt: String,
         history: List<AgentMessage>,
         ctx: RingContextSnapshot,
+        runtimeNvidiaApiKey: String,
         modelId: String,
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
         onTextDelta: (String) -> Unit
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val apiKey = getNvidiaApiKey()
+        val apiKey = getNvidiaApiKey(runtimeNvidiaApiKey, ctx.config.allowBuildConfigSecretsFallback)
         if (apiKey.isEmpty()) {
             throw IllegalStateException(
-                "NVIDIA_API_KEY is not configured. Add NVIDIA_API_KEY in the AI Studio Secrets panel and rebuild."
+                "NVIDIA API key is not configured. Enter your key in Routes & Settings (or add NVIDIA_API_KEY in AI Studio Secrets)."
             )
         }
 
