@@ -1,11 +1,17 @@
 package com.example.state
 
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.data.ai.RingContextSnapshot
 import com.example.data.model.A8HealthSnapshot
+import com.example.data.model.AgentBackend
+import com.example.data.model.AgentMessage
+import com.example.data.model.AgentTraceStep
+import com.example.data.model.ClaudeAuthState
 import com.example.data.model.CustomEndpoint
 import com.example.data.model.FileEntry
 import com.example.data.model.MacroEntity
@@ -13,6 +19,7 @@ import com.example.data.model.McpCallResult
 import com.example.data.model.McpToolSchema
 import com.example.data.model.NodeId
 import com.example.data.model.PcHealthSnapshot
+import com.example.data.model.PtyHostOption
 import com.example.data.model.ResolvedRoute
 import com.example.data.model.RingConfig
 import com.example.data.model.RouteKind
@@ -22,7 +29,10 @@ import com.example.data.model.ShellHistoryEntity
 import com.example.data.model.ShellOutput
 import com.example.data.model.TransferTask
 import com.example.data.model.TransportRoute
+import com.example.data.model.WsPtyStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +43,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
 data class FileBrowserState(
     val currentNode: NodeId = NodeId.S23,
@@ -58,14 +69,28 @@ data class MacroDeckState(
     val drawerExpanded: Boolean = false
 )
 
+data class AgentUiState(
+    val messages: List<AgentMessage> = emptyList(),
+    val isRunning: Boolean = false,
+    val selectedBackend: AgentBackend = AgentBackend.GEMINI,
+    val claudeAuth: ClaudeAuthState = ClaudeAuthState(),
+    val askSheetVisible: Boolean = false,
+    val askSheetSeed: String = ""
+)
+
 data class ConsoleState(
-    val selectedMode: Int = 0, // 0=Web PTY, 1=Shell Runner, 2=MCP Inspector
+    val selectedMode: Int = 0, // 0=Agent, 1=Web PTY, 2=Shell Runner, 3=MCP Inspector
     val shellTarget: String = "PC", // "PC", "A8", "PC_VIA_A8", "A8_VIA_PC"
     val shellRunning: Boolean = false,
     val shellOutput: ShellOutput? = null,
+    val webPtyEngine: Int = 0, // 0=WebView xterm.js, 1=Native WS PTY
+    val webPtyEndpointId: String? = null, // null = active PC route, else CustomEndpoint.id
     val webPtyCustomUrl: String? = null,
     val webPtyPendingCommand: String? = null,
+    val ptyHosts: List<PtyHostOption> = listOf(PtyHostOption("local", "local bash", "local")),
+    val selectedPtyHost: PtyHostOption = PtyHostOption("local", "local bash", "local"),
     val mcpServerKind: ServerKind = ServerKind.TUNNEL_HUB,
+    val mcpSelectedCustomId: String? = null,
     val mcpCustomUrl: String = "",
     val mcpTools: List<McpToolSchema> = emptyList(),
     val mcpLoadingTools: Boolean = false,
@@ -94,6 +119,9 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     val safTreeUri: StateFlow<String?> = container.configStore.safTreeUriFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    val anthropicApiKey: StateFlow<String> = container.configStore.anthropicApiKeyFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
     val macros: StateFlow<List<MacroEntity>> = container.macroRepository.allMacros
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -101,6 +129,11 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val transfers: StateFlow<List<TransferTask>> = container.transferManager.transfers
+
+    val wsPtyStatus: StateFlow<WsPtyStatus> = container.wsPtyClient.status
+    val wsPtyOutput: StateFlow<String> = container.wsPtyClient.outputBuffer
+    val wsPtyError: StateFlow<String?> = container.wsPtyClient.errorMessage
+    val wsPtyActiveEndpoint: StateFlow<String> = container.wsPtyClient.activeEndpoint
 
     private val _dashboard = MutableStateFlow(RingDashboardState())
     val dashboard: StateFlow<RingDashboardState> = _dashboard.asStateFlow()
@@ -114,14 +147,23 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     private val _console = MutableStateFlow(ConsoleState())
     val console: StateFlow<ConsoleState> = _console.asStateFlow()
 
+    private val _agent = MutableStateFlow(AgentUiState())
+    val agent: StateFlow<AgentUiState> = _agent.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private var lastNetworkEvent = 0L
+    private var activeAgentJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             container.macroRepository.ensureDefaultPresets()
+        }
+        viewModelScope.launch {
+            config.collectLatest { cfg ->
+                _agent.update { it.copy(selectedBackend = cfg.preferredAgentBackend) }
+            }
         }
         // Event-driven refresh on ConnectivityManager.NetworkCallback transitions ONLY
         viewModelScope.launch {
@@ -523,6 +565,16 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     fun cancelTransfer(id: String) = container.transferManager.cancelTransfer(id)
     fun clearFinishedTransfers() = container.transferManager.clearFinishedTransfers()
 
+    fun retryTransfer(id: String) {
+        container.transferManager.retryTransfer(
+            taskId = id,
+            config = config.value,
+            activePc = _dashboard.value.pcRoute,
+            activeA8 = _dashboard.value.a8Route
+        )
+        postToast("Retrying transfer...")
+    }
+
     fun uploadUriToTarget(uri: Uri, targetNode: NodeId) {
         val cfg = config.value
         val dir = _files.value.paths[targetNode] ?: when (targetNode) {
@@ -672,11 +724,158 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    // ─── Console (Web PTY / Raw Shell / MCP Inspector) ───────────────────────
+    // ─── AI Agent (Gemini + Claude Code + Claude API) ───────────────────────
+
+    fun openAskRingSheet(seedPrompt: String = "") {
+        _agent.update { it.copy(askSheetVisible = true, askSheetSeed = seedPrompt) }
+        if (!_agent.value.claudeAuth.checked && _agent.value.selectedBackend == AgentBackend.CLAUDE_CODE) {
+            refreshClaudeAuth()
+        }
+    }
+
+    fun dismissAskRingSheet() {
+        _agent.update { it.copy(askSheetVisible = false) }
+    }
+
+    fun selectAgentBackend(backend: AgentBackend) {
+        _agent.update { it.copy(selectedBackend = backend) }
+        viewModelScope.launch {
+            container.configStore.updateConfig { it.copy(preferredAgentBackend = backend) }
+        }
+        if (backend == AgentBackend.CLAUDE_CODE && !_agent.value.claudeAuth.checked) {
+            refreshClaudeAuth()
+        }
+    }
+
+    fun refreshClaudeAuth() {
+        viewModelScope.launch {
+            _agent.update { it.copy(claudeAuth = it.claudeAuth.copy(checking = true)) }
+            val ctx = RingContextSnapshot(
+                config = config.value,
+                pcRoute = _dashboard.value.pcRoute,
+                a8Route = _dashboard.value.a8Route,
+                pcHealth = _dashboard.value.pcHealth,
+                a8Health = _dashboard.value.a8Health,
+                macros = macros.value
+            )
+            val status = container.agentEngine.checkClaudeAuth(ctx)
+            _agent.update { it.copy(claudeAuth = status) }
+        }
+    }
+
+    fun sendAgentMessage(prompt: String) {
+        val clean = prompt.trim()
+        if (clean.isEmpty() || _agent.value.isRunning) return
+
+        val backend = _agent.value.selectedBackend
+        val userMsg = AgentMessage(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            text = clean
+        )
+        val assistantMsgId = UUID.randomUUID().toString()
+        val placeholderMsg = AgentMessage(
+            id = assistantMsgId,
+            role = "assistant",
+            text = "",
+            backendUsed = backend,
+            modelDetail = backend.subtitle,
+            isStreaming = true
+        )
+
+        val priorHistory = _agent.value.messages
+        _agent.update {
+            it.copy(
+                messages = it.messages + userMsg + placeholderMsg,
+                isRunning = true
+            )
+        }
+
+        activeAgentJob = viewModelScope.launch {
+            try {
+                val ctx = RingContextSnapshot(
+                    config = config.value,
+                    pcRoute = _dashboard.value.pcRoute,
+                    a8Route = _dashboard.value.a8Route,
+                    pcHealth = _dashboard.value.pcHealth,
+                    a8Health = _dashboard.value.a8Health,
+                    macros = macros.value
+                )
+                val (finalText, modelLabel) = container.agentEngine.runTurn(
+                    backend = backend,
+                    userPrompt = clean,
+                    history = priorHistory,
+                    ctx = ctx,
+                    anthropicApiKey = anthropicApiKey.value,
+                    onStepUpdate = { steps ->
+                        updateAgentMessage(assistantMsgId) { msg ->
+                            msg.copy(steps = steps)
+                        }
+                    },
+                    onTextDelta = { partial ->
+                        updateAgentMessage(assistantMsgId) { msg ->
+                            msg.copy(text = partial, isStreaming = true)
+                        }
+                    }
+                )
+                updateAgentMessage(assistantMsgId) { msg ->
+                    msg.copy(
+                        text = finalText,
+                        modelDetail = modelLabel,
+                        isStreaming = false
+                    )
+                }
+            } catch (ce: CancellationException) {
+                updateAgentMessage(assistantMsgId) { msg ->
+                    val currentText = msg.text.ifBlank { "Agent run stopped." }
+                    msg.copy(text = currentText, isStreaming = false)
+                }
+                throw ce
+            } catch (e: Exception) {
+                Log.e("RingHubViewModel", "Agent turn failed", e)
+                val errText = e.localizedMessage ?: e.message ?: "Agent execution failed."
+                updateAgentMessage(assistantMsgId) { msg ->
+                    msg.copy(
+                        role = "error",
+                        text = errText,
+                        isStreaming = false
+                    )
+                }
+            } finally {
+                _agent.update { it.copy(isRunning = false) }
+            }
+        }
+    }
+
+    fun stopAgentRun() {
+        activeAgentJob?.cancel()
+        activeAgentJob = null
+        _agent.update { it.copy(isRunning = false) }
+        postToast("Stopped Agent run")
+    }
+
+    fun clearAgentChat() {
+        if (_agent.value.isRunning) stopAgentRun()
+        _agent.update { it.copy(messages = emptyList()) }
+    }
+
+    private fun updateAgentMessage(id: String, transform: (AgentMessage) -> AgentMessage) {
+        _agent.update { state ->
+            state.copy(messages = state.messages.map { if (it.id == id) transform(it) else it })
+        }
+    }
+
+    // ─── Console (Agent / Web PTY / Raw Shell / MCP Inspector) ───────────────
 
     fun setConsoleMode(mode: Int) {
         _console.update { it.copy(selectedMode = mode) }
-        if (mode == 2 && _console.value.mcpTools.isEmpty() && !_console.value.mcpLoadingTools) {
+        if (mode == 0 && _agent.value.selectedBackend == AgentBackend.CLAUDE_CODE && !_agent.value.claudeAuth.checked) {
+            refreshClaudeAuth()
+        }
+        if (mode == 1) {
+            refreshPtyHosts()
+        }
+        if (mode == 3 && _console.value.mcpTools.isEmpty() && !_console.value.mcpLoadingTools) {
             fetchMcpTools()
         }
     }
@@ -714,7 +913,91 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch { container.macroRepository.clearHistory() }
     }
 
+    fun selectWebPtyEngine(engine: Int) {
+        _console.update { it.copy(webPtyEngine = engine) }
+        if (engine == 1 && wsPtyStatus.value == WsPtyStatus.DISCONNECTED) {
+            connectWsPty()
+        }
+    }
+
+    fun selectWebPtyEndpoint(endpointId: String?) {
+        _console.update { it.copy(webPtyEndpointId = endpointId) }
+        if (_console.value.webPtyEngine == 1) {
+            connectWsPty()
+        }
+    }
+
+    fun selectPtyHost(host: PtyHostOption) {
+        _console.update { it.copy(selectedPtyHost = host) }
+        if (_console.value.webPtyEngine == 1) {
+            connectWsPty(host)
+        }
+    }
+
+    fun clearPendingWebPtyCommand() {
+        _console.update { it.copy(webPtyPendingCommand = null) }
+    }
+
+    fun launchCommandInWebPty(command: String) {
+        _agent.update { it.copy(askSheetVisible = false) }
+        _console.update {
+            it.copy(
+                selectedMode = 1,
+                webPtyPendingCommand = command
+            )
+        }
+        if (_console.value.webPtyEngine == 1) {
+            if (wsPtyStatus.value != WsPtyStatus.CONNECTED) {
+                connectWsPty()
+            }
+            container.wsPtyClient.sendInput(command)
+        }
+    }
+
+    fun launchSshInPty(host: String) {
+        val option = PtyHostOption(host, "ssh $host", "ssh", host, 22)
+        _console.update {
+            it.copy(
+                selectedMode = 1,
+                selectedPtyHost = option,
+                webPtyPendingCommand = "ssh $host\n"
+            )
+        }
+        if (_console.value.webPtyEngine == 1) {
+            connectWsPty(option)
+        }
+    }
+
+    fun refreshPtyHosts() {
+        viewModelScope.launch {
+            val hosts = container.wsPtyClient.fetchHosts(activeWebPtyUrl(), config.value)
+            _console.update { it.copy(ptyHosts = hosts) }
+        }
+    }
+
+    fun connectWsPty(hostOption: PtyHostOption = _console.value.selectedPtyHost) {
+        container.wsPtyClient.connect(activeWebPtyUrl(), hostOption)
+    }
+
+    fun disconnectWsPty() {
+        container.wsPtyClient.disconnect()
+    }
+
+    fun sendWsPtyInput(raw: String) {
+        if (!container.wsPtyClient.sendInput(raw)) {
+            postToast("WS PTY not connected")
+        }
+    }
+
+    fun clearWsPtyOutput() {
+        container.wsPtyClient.clearBuffer()
+    }
+
     fun activeWebPtyUrl(): String {
+        val epId = _console.value.webPtyEndpointId
+        if (!epId.isNullOrBlank()) {
+            config.value.customEndpoints.firstOrNull { it.id == epId }?.let { return it.url }
+        }
         val custom = _console.value.webPtyCustomUrl
         if (!custom.isNullOrBlank()) return custom
         val cfg = config.value
@@ -727,10 +1010,11 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun setMcpServer(kind: ServerKind, customUrl: String = _console.value.mcpCustomUrl) {
+    fun setMcpServer(kind: ServerKind, customUrl: String = _console.value.mcpCustomUrl, customEndpointId: String? = null) {
         _console.update {
             it.copy(
                 mcpServerKind = kind,
+                mcpSelectedCustomId = customEndpointId,
                 mcpCustomUrl = customUrl,
                 mcpTools = emptyList(),
                 mcpSelectedTool = null,
@@ -742,6 +1026,10 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
 
     fun currentMcpServerUrl(): String {
         val cfg = config.value
+        val customId = _console.value.mcpSelectedCustomId
+        if (!customId.isNullOrBlank()) {
+            cfg.customEndpoints.firstOrNull { it.id == customId }?.let { return it.url.trim() }
+        }
         return when (_console.value.mcpServerKind) {
             ServerKind.TUNNEL_HUB -> {
                 val r = container.transportRouter.orderedPcRoutes(cfg, _dashboard.value.pcRoute).firstOrNull()
@@ -821,6 +1109,13 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             container.configStore.updateConfig(transform)
             postToast("Saved ring settings")
+        }
+    }
+
+    fun saveAnthropicApiKey(key: String) {
+        viewModelScope.launch {
+            container.configStore.saveAnthropicApiKey(key)
+            postToast(if (key.isBlank()) "Cleared Anthropic key" else "Saved Anthropic API key")
         }
     }
 

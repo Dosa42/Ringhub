@@ -16,6 +16,7 @@ import com.example.data.model.ResolvedRoute
 import com.example.data.model.RingConfig
 import com.example.data.model.TransferStatus
 import com.example.data.model.TransferTask
+import com.example.data.network.HttpClients
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,12 +27,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody
+import okio.BufferedSink
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -58,6 +64,50 @@ class FileTransferManager(
 
     fun clearFinishedTransfers() {
         _transfers.value = _transfers.value.filter { it.status == TransferStatus.RUNNING }
+    }
+
+    fun retryTransfer(
+        taskId: String,
+        config: RingConfig,
+        activePc: ResolvedRoute?,
+        activeA8: ResolvedRoute?,
+        onComplete: ((File?) -> Unit)? = null
+    ) {
+        val task = _transfers.value.firstOrNull { it.id == taskId } ?: return
+        if (task.status == TransferStatus.RUNNING) return
+        val dir = task.targetDir.ifBlank {
+            task.targetPath.substringBeforeLast('/', "/")
+        }
+        if (task.isUriUpload) {
+            sendUriToNode(
+                uri = Uri.parse(task.sourcePath),
+                targetNode = task.targetNode,
+                targetDir = dir,
+                config = config,
+                activePc = activePc,
+                activeA8 = activeA8,
+                customFileName = task.fileName
+            )
+        } else {
+            val entry = FileEntry(
+                node = task.sourceNode,
+                name = task.fileName,
+                fullPath = task.sourcePath,
+                isDirectory = false,
+                sizeBytes = task.totalBytes,
+                isSaf = task.isSaf,
+                safUriString = task.safUriString
+            )
+            startTransfer(
+                source = entry,
+                targetNode = task.targetNode,
+                targetDir = dir,
+                config = config,
+                activePc = activePc,
+                activeA8 = activeA8,
+                onComplete = onComplete
+            )
+        }
     }
 
     private fun addTask(task: TransferTask) {
@@ -442,8 +492,12 @@ class FileTransferManager(
             sourcePath = source.fullPath,
             targetNode = targetNode,
             targetPath = targetPath,
+            targetDir = targetDir,
             totalBytes = source.sizeBytes,
-            routeUsed = "${source.node.shortLabel} → ${targetNode.shortLabel}"
+            routeUsed = "${source.node.shortLabel} → ${targetNode.shortLabel}",
+            isSaf = source.isSaf,
+            safUriString = source.safUriString,
+            isUriUpload = false
         )
         addTask(task)
 
@@ -462,14 +516,22 @@ class FileTransferManager(
                         dest
                     }
                     source.node == NodeId.S23 && targetNode == NodeId.PC -> {
-                        val stream = openS23Input(source)
-                        stream.use { sendStreamToPc(id, it, source.sizeBytes, targetPath, config, activePc, activeA8) }
+                        val uploadedViaBridge = if (source.sizeBytes > 0) {
+                            trySendViaPcBridge(id, { openS23Input(source) }, source.sizeBytes, targetPath, config, activePc)
+                        } else false
+                        if (!uploadedViaBridge) {
+                            val stream = openS23Input(source)
+                            stream.use { sendStreamToPc(id, it, source.sizeBytes, targetPath, config, activePc, activeA8) }
+                        }
                         null
                     }
                     source.node == NodeId.PC && targetNode == NodeId.S23 -> {
                         val dest = File(targetDir, source.name)
                         dest.parentFile?.mkdirs()
-                        pullFromPcToFile(id, source.fullPath, source.sizeBytes, dest, config, activePc, activeA8)
+                        val pulledViaBridge = tryPullViaPcBridge(id, source.fullPath, source.sizeBytes, dest, config, activePc)
+                        if (!pulledViaBridge) {
+                            pullFromPcToFile(id, source.fullPath, source.sizeBytes, dest, config, activePc, activeA8)
+                        }
                         dest
                     }
                     source.node == NodeId.PC && targetNode == NodeId.A8 -> {
@@ -528,12 +590,39 @@ class FileTransferManager(
                 sourcePath = uri.toString(),
                 targetNode = targetNode,
                 targetPath = targetPath,
+                targetDir = targetDir,
                 totalBytes = size,
-                routeUsed = "Share → ${targetNode.shortLabel}"
+                routeUsed = "Share → ${targetNode.shortLabel}",
+                isSaf = true,
+                safUriString = uri.toString(),
+                isUriUpload = true
             )
         )
         val job = transferScope.launch {
             try {
+                if (targetNode == NodeId.PC && size > 0) {
+                    val bridgeOk = trySendViaPcBridge(
+                        taskId = id,
+                        openStream = {
+                            context.contentResolver.openInputStream(uri)
+                                ?: throw IllegalStateException("Unable to open shared content stream")
+                        },
+                        totalBytes = size,
+                        remotePath = targetPath,
+                        config = config,
+                        activePc = activePc
+                    )
+                    if (bridgeOk) {
+                        updateTask(id) {
+                            it.copy(
+                                status = TransferStatus.COMPLETED,
+                                transferredBytes = if (it.totalBytes > 0) it.totalBytes else it.transferredBytes,
+                                message = "Sent via PC Bridge → $targetPath"
+                            )
+                        }
+                        return@launch
+                    }
+                }
                 val input = context.contentResolver.openInputStream(uri)
                     ?: throw IllegalStateException("Unable to open shared content stream")
                 input.use { stream ->
@@ -799,6 +888,124 @@ class FileTransferManager(
                 if (decoded.size < chunkSize) break
             }
         }
+    }
+
+    /**
+     * Direct binary HTTP PUT via PC Bridge (:8799 or /bridge/) when active, bypassing base64 overhead.
+     */
+    private suspend fun trySendViaPcBridge(
+        taskId: String,
+        openStream: () -> InputStream,
+        totalBytes: Long,
+        remotePath: String,
+        config: RingConfig,
+        activePc: ResolvedRoute?
+    ): Boolean {
+        val router = repository.router
+        val routes = router.orderedPcRoutes(config, activePc)
+        val encodedPath = URLEncoder.encode(remotePath, "UTF-8")
+        for (r in routes) {
+            val base = router.pcBridgeUrl(r, config).trimEnd('/')
+            val (healthy, _) = router.probeHttp("$base/")
+            if (!healthy) continue
+
+            val ok = runCatching {
+                val startMs = SystemClock.elapsedRealtime()
+                val body = object : RequestBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength(): Long = if (totalBytes > 0) totalBytes else -1L
+                    override fun writeTo(sink: BufferedSink) {
+                        openStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var sent = 0L
+                            var read: Int
+                            while (input.read(buf).also { read = it } != -1) {
+                                sink.write(buf, 0, read)
+                                sent += read
+                                val elapsedSec = ((SystemClock.elapsedRealtime() - startMs) / 1000.0).coerceAtLeast(0.05)
+                                updateTask(taskId) {
+                                    it.copy(
+                                        transferredBytes = sent,
+                                        totalBytes = totalBytes.coerceAtLeast(sent),
+                                        speedMBps = (sent / (1024.0 * 1024.0)) / elapsedSec,
+                                        routeUsed = "PC Bridge HTTP (${r.kind.label})"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                val req = Request.Builder()
+                    .url("$base/file?path=$encodedPath")
+                    .header("X-Target-Path", remotePath)
+                    .put(body)
+                    .build()
+                HttpClients.commandClient.newCall(req).execute().use { resp ->
+                    resp.isSuccessful
+                }
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
+    /**
+     * Direct binary HTTP GET via PC Bridge (:8799 or /bridge/) when active, bypassing base64 overhead.
+     */
+    private suspend fun tryPullViaPcBridge(
+        taskId: String,
+        remotePath: String,
+        totalBytes: Long,
+        localDest: File,
+        config: RingConfig,
+        activePc: ResolvedRoute?
+    ): Boolean {
+        val router = repository.router
+        val routes = router.orderedPcRoutes(config, activePc)
+        val encodedPath = URLEncoder.encode(remotePath, "UTF-8")
+        for (r in routes) {
+            val base = router.pcBridgeUrl(r, config).trimEnd('/')
+            val (healthy, _) = router.probeHttp("$base/")
+            if (!healthy) continue
+
+            val ok = runCatching {
+                val startMs = SystemClock.elapsedRealtime()
+                val req = Request.Builder()
+                    .url("$base/file?path=$encodedPath")
+                    .header("X-Source-Path", remotePath)
+                    .get()
+                    .build()
+                HttpClients.commandClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.body ?: return@use false
+                    val contentLen = body.contentLength().takeIf { it > 0 } ?: totalBytes
+                    FileOutputStream(localDest, false).use { out ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var received = 0L
+                            var read: Int
+                            while (input.read(buf).also { read = it } != -1) {
+                                coroutineContext.ensureActive()
+                                out.write(buf, 0, read)
+                                received += read
+                                val elapsedSec = ((SystemClock.elapsedRealtime() - startMs) / 1000.0).coerceAtLeast(0.05)
+                                updateTask(taskId) {
+                                    it.copy(
+                                        transferredBytes = received,
+                                        totalBytes = contentLen.coerceAtLeast(received),
+                                        speedMBps = (received / (1024.0 * 1024.0)) / elapsedSec,
+                                        routeUsed = "PC Bridge HTTP (${r.kind.label})"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
     }
 
     /**

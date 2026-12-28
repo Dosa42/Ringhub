@@ -13,12 +13,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,13 +26,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,7 +48,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,14 +65,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.model.AgentBackend
 import com.example.data.model.McpToolSchema
+import com.example.data.model.PtyHostOption
 import com.example.data.model.RingConfig
 import com.example.data.model.ServerKind
 import com.example.data.model.ShellHistoryEntity
+import com.example.data.model.WsPtyStatus
+import com.example.state.AgentUiState
 import com.example.state.ConsoleState
+import com.example.ui.agent.AgentPane
 import com.example.ui.components.MonospaceOutputBox
 import com.example.ui.components.RingPanel
+import com.example.ui.components.StatusDot
 import com.example.ui.theme.AmberPivot
 import com.example.ui.theme.CrimsonOffline
 import com.example.ui.theme.CyanLink
@@ -85,22 +91,42 @@ import org.json.JSONObject
 @Composable
 fun ConsoleScreen(
     state: ConsoleState,
+    agentState: AgentUiState,
     config: RingConfig,
     activeWebPtyUrl: String,
     activeMcpUrl: String,
     shellHistory: List<ShellHistoryEntity>,
+    wsPtyStatus: WsPtyStatus,
+    wsPtyOutput: String,
+    wsPtyError: String?,
+    wsPtyActiveEndpoint: String,
     onSelectMode: (Int) -> Unit,
+    onSelectAgentBackend: (AgentBackend) -> Unit,
+    onRefreshClaudeAuth: () -> Unit,
+    onLaunchClaudeSignIn: () -> Unit,
+    onSendAgentPrompt: (String) -> Unit,
+    onStopAgentRun: () -> Unit,
+    onClearAgentChat: () -> Unit,
+    onSelectWebPtyEngine: (Int) -> Unit,
+    onSelectWebPtyEndpoint: (String?) -> Unit,
+    onSelectPtyHost: (PtyHostOption) -> Unit,
+    onRefreshPtyHosts: () -> Unit,
+    onClearPendingWebPtyCommand: () -> Unit,
+    onConnectWsPty: (PtyHostOption) -> Unit,
+    onDisconnectWsPty: () -> Unit,
+    onSendWsPtyInput: (String) -> Unit,
+    onClearWsPtyOutput: () -> Unit,
     onSelectShellTarget: (String) -> Unit,
     onRunShell: (String) -> Unit,
     onClearHistory: () -> Unit,
-    onSelectMcpServer: (ServerKind, String) -> Unit,
+    onSelectMcpServer: (ServerKind, String, String?) -> Unit,
     onFetchMcpTools: () -> Unit,
     onSelectMcpTool: (McpToolSchema) -> Unit,
     onCallMcpTool: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxSize()) {
-        // Header + Mode Switcher
+        // Header + 4-Mode Switcher
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -108,9 +134,9 @@ fun ConsoleScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Terminal & MCP", style = MaterialTheme.typography.headlineMedium)
+            Text("Agent & Console", style = MaterialTheme.typography.headlineMedium)
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val modes = listOf("Web PTY", "Shell", "MCP Tools")
+                val modes = listOf("Agent", "Web PTY", "Shell", "MCP")
                 modes.forEachIndexed { idx, label ->
                     SegmentedButton(
                         selected = state.selectedMode == idx,
@@ -118,19 +144,43 @@ fun ConsoleScreen(
                         shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
                         modifier = Modifier.testTag("console_mode_$idx")
                     ) {
-                        Text(label, style = MaterialTheme.typography.labelLarge)
+                        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
             }
         }
 
         when (state.selectedMode) {
-            0 -> WebPtyPane(
-                baseUrl = activeWebPtyUrl,
-                config = config,
+            0 -> AgentPane(
+                state = agentState,
+                onSelectBackend = onSelectAgentBackend,
+                onRefreshClaudeAuth = onRefreshClaudeAuth,
+                onLaunchClaudeSignIn = onLaunchClaudeSignIn,
+                onSendPrompt = onSendAgentPrompt,
+                onStopRun = onStopAgentRun,
+                onClearChat = onClearAgentChat,
                 modifier = Modifier.weight(1f)
             )
-            1 -> ShellRunnerPane(
+            1 -> WebPtyPane(
+                state = state,
+                baseUrl = activeWebPtyUrl,
+                config = config,
+                wsPtyStatus = wsPtyStatus,
+                wsPtyOutput = wsPtyOutput,
+                wsPtyError = wsPtyError,
+                wsPtyActiveEndpoint = wsPtyActiveEndpoint,
+                onSelectEngine = onSelectWebPtyEngine,
+                onSelectEndpoint = onSelectWebPtyEndpoint,
+                onSelectHost = onSelectPtyHost,
+                onRefreshHosts = onRefreshPtyHosts,
+                onClearPendingCommand = onClearPendingWebPtyCommand,
+                onConnectWs = onConnectWsPty,
+                onDisconnectWs = onDisconnectWsPty,
+                onSendWsInput = onSendWsPtyInput,
+                onClearWsOutput = onClearWsPtyOutput,
+                modifier = Modifier.weight(1f)
+            )
+            2 -> ShellRunnerPane(
                 state = state,
                 history = shellHistory,
                 onSelectTarget = onSelectShellTarget,
@@ -138,7 +188,7 @@ fun ConsoleScreen(
                 onClearHistory = onClearHistory,
                 modifier = Modifier.weight(1f)
             )
-            2 -> McpInspectorPane(
+            3 -> McpInspectorPane(
                 state = state,
                 activeMcpUrl = activeMcpUrl,
                 config = config,
@@ -155,13 +205,29 @@ fun ConsoleScreen(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun WebPtyPane(
+    state: ConsoleState,
     baseUrl: String,
     config: RingConfig,
+    wsPtyStatus: WsPtyStatus,
+    wsPtyOutput: String,
+    wsPtyError: String?,
+    wsPtyActiveEndpoint: String,
+    onSelectEngine: (Int) -> Unit,
+    onSelectEndpoint: (String?) -> Unit,
+    onSelectHost: (PtyHostOption) -> Unit,
+    onRefreshHosts: () -> Unit,
+    onClearPendingCommand: () -> Unit,
+    onConnectWs: (PtyHostOption) -> Unit,
+    onDisconnectWs: () -> Unit,
+    onSendWsInput: (String) -> Unit,
+    onClearWsOutput: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var ctrlArmed by remember { mutableStateOf(false) }
+    var wsInputDraft by remember { mutableStateOf("") }
+    val wsScrollState = rememberScrollState()
 
     fun sendKeyJs(key: String, code: String = key, keyCode: Int = 0, ctrl: Boolean = false) {
         val wv = webViewRef ?: return
@@ -180,6 +246,10 @@ private fun WebPtyPane(
     }
 
     fun injectText(text: String) {
+        if (state.webPtyEngine == 1) {
+            onSendWsInput(text)
+            return
+        }
         val wv = webViewRef ?: return
         val escaped = text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
         val js = """
@@ -202,14 +272,72 @@ private fun WebPtyPane(
         } else emptyMap()
     }
 
+    LaunchedEffect(baseUrl, state.webPtyEngine) {
+        if (state.webPtyEngine == 0) {
+            webViewRef?.loadUrl(baseUrl, headers)
+        }
+    }
+
+    LaunchedEffect(state.webPtyPendingCommand, state.webPtyEngine, webViewRef) {
+        val pending = state.webPtyPendingCommand
+        if (!pending.isNullOrBlank() && state.webPtyEngine == 0 && webViewRef != null) {
+            injectText(pending)
+            onClearPendingCommand()
+        }
+    }
+
+    LaunchedEffect(wsPtyOutput.length) {
+        if (state.webPtyEngine == 1) {
+            wsScrollState.animateScrollTo(wsScrollState.maxValue)
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        // Active URL + Shortcut Chips
+        // Engine Switcher (WebView vs Native WS) + Endpoints
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = state.webPtyEngine == 0,
+                onClick = { onSelectEngine(0) },
+                label = { Text("WebView", style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.testTag("pty_engine_webview")
+            )
+            FilterChip(
+                selected = state.webPtyEngine == 1,
+                onClick = { onSelectEngine(1) },
+                label = { Text("Native WS", style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.testTag("pty_engine_native_ws")
+            )
+            FilterChip(
+                selected = state.webPtyEndpointId == null,
+                onClick = { onSelectEndpoint(null) },
+                label = { Text("Active PC", style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.testTag("pty_endpoint_active_pc")
+            )
+            config.customEndpoints.forEach { ep ->
+                FilterChip(
+                    selected = state.webPtyEndpointId == ep.id,
+                    onClick = { onSelectEndpoint(ep.id) },
+                    label = { Text(ep.name, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.testTag("pty_endpoint_${ep.id}")
+                )
+            }
+        }
+
+        // URL + Host Shortcuts Row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -220,35 +348,57 @@ private fun WebPtyPane(
                 maxLines = 1
             )
             Surface(
-                modifier = Modifier.clickable { webViewRef?.loadUrl(baseUrl, headers) },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clickable {
+                        if (state.webPtyEngine == 0) {
+                            webViewRef?.loadUrl(baseUrl, headers)
+                        } else {
+                            onConnectWs(state.selectedPtyHost)
+                        }
+                        onRefreshHosts()
+                    }
+                    .testTag("pty_reload_button"),
                 shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Reload PTY", modifier = Modifier.size(14.dp), tint = CyanLink)
-                    Text("Reload", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                    Text(if (state.webPtyEngine == 0) "Reload" else "Reconnect", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                }
+            }
+            state.ptyHosts.forEach { hostOpt ->
+                val isSelected = state.selectedPtyHost.id == hostOpt.id
+                Surface(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            onSelectHost(hostOpt)
+                            if (state.webPtyEngine == 0 && hostOpt.mode == "ssh" && hostOpt.target.isNotBlank()) {
+                                injectText("ssh ${hostOpt.target}\n")
+                            }
+                        },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSelected) AmberPivot.copy(alpha = 0.22f) else AmberPivot.copy(alpha = 0.10f),
+                    border = BorderStroke(1.dp, AmberPivot.copy(alpha = if (isSelected) 0.9f else 0.45f))
+                ) {
+                    Text(
+                        hostOpt.label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                        color = AmberPivot,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
             Surface(
-                modifier = Modifier.clickable { injectText("ssh jackpotlte\n") },
-                shape = RoundedCornerShape(8.dp),
-                color = AmberPivot.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, AmberPivot.copy(alpha = 0.5f))
-            ) {
-                Text(
-                    "ssh jackpotlte",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
-                    color = AmberPivot,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
-            }
-            Surface(
-                modifier = Modifier.clickable { injectText("adb -s ${config.s23TailscaleIp}:${config.s23AdbPort} shell\n") },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clickable { injectText("adb -s ${config.s23TailscaleIp}:${config.s23AdbPort} shell\n") },
                 shape = RoundedCornerShape(8.dp),
                 color = CyanLink.copy(alpha = 0.14f),
                 border = BorderStroke(1.dp, CyanLink.copy(alpha = 0.5f))
@@ -257,37 +407,162 @@ private fun WebPtyPane(
                     "adb s23 shell",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
                     color = CyanLink,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                 )
             }
         }
 
-        // Embedded WebView for xterm.js Web PTY
-        AndroidView(
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+        if (state.webPtyEngine == 0) {
+            // Embedded WebView for xterm.js Web PTY
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                        }
+                        loadUrl(baseUrl, headers)
+                        webViewRef = this
                     }
-                    loadUrl(baseUrl, headers)
-                    webViewRef = this
+                },
+                update = { wv ->
+                    webViewRef = wv
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.background)
+            )
+        } else {
+            // Native WebSocket PTY Console
+            val statusColor = when (wsPtyStatus) {
+                WsPtyStatus.CONNECTED -> EmeraldOnline
+                WsPtyStatus.CONNECTING -> AmberPivot
+                WsPtyStatus.ERROR -> CrimsonOffline
+                WsPtyStatus.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusDot(statusColor, size = 7.dp)
+                        Text(
+                            text = "${wsPtyStatus.name} • ${wsPtyActiveEndpoint.ifBlank { state.selectedPtyHost.label }}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                            color = statusColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (wsPtyStatus == WsPtyStatus.CONNECTED || wsPtyStatus == WsPtyStatus.CONNECTING) {
+                            IconButton(
+                                onClick = onDisconnectWs,
+                                modifier = Modifier.testTag("ws_pty_disconnect_button")
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Disconnect WS PTY", tint = CrimsonOffline, modifier = Modifier.size(18.dp))
+                            }
+                        } else {
+                            IconButton(
+                                onClick = { onConnectWs(state.selectedPtyHost) },
+                                modifier = Modifier.testTag("ws_pty_connect_button")
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Connect WS PTY", tint = EmeraldOnline, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        IconButton(
+                            onClick = onClearWsOutput,
+                            modifier = Modifier.testTag("ws_pty_clear_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear WS PTY buffer", modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
-            },
-            update = { wv ->
-                webViewRef = wv
-            },
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.background)
-        )
+
+                if (!wsPtyError.isNullOrBlank()) {
+                    Text(
+                        text = wsPtyError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CrimsonOffline,
+                        maxLines = 2
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .border(1.dp, statusColor.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .verticalScroll(wsScrollState)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = wsPtyOutput.ifBlank { "Native WS PTY ready (${state.selectedPtyHost.label}). Tap Play or enter a command below." },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = MonoFont,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            ),
+                            color = if (wsPtyOutput.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = wsInputDraft,
+                        onValueChange = { wsInputDraft = it },
+                        placeholder = { Text("Send line to WS PTY...", style = MaterialTheme.typography.labelMedium) },
+                        textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = {
+                            onSendWsInput(wsInputDraft + "\n")
+                            wsInputDraft = ""
+                        }),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ws_pty_input")
+                    )
+                    Button(
+                        onClick = {
+                            onSendWsInput(wsInputDraft + "\n")
+                            wsInputDraft = ""
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldOnline),
+                        modifier = Modifier.testTag("ws_pty_send_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send to WS PTY")
+                    }
+                }
+            }
+        }
 
         // Custom Soft-Key Terminal Toolbar
         Row(
@@ -299,13 +574,22 @@ private fun WebPtyPane(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             SoftKeyButton("CTRL", active = ctrlArmed) { ctrlArmed = !ctrlArmed }
-            SoftKeyButton("C-c") { sendKeyJs("c", "KeyC", 67, ctrl = true); ctrlArmed = false }
-            SoftKeyButton("TAB") { sendKeyJs("Tab", "Tab", 9, ctrl = ctrlArmed); ctrlArmed = false }
-            SoftKeyButton("ESC") { sendKeyJs("Escape", "Escape", 27, ctrl = false); ctrlArmed = false }
-            SoftKeyButton("←") { sendKeyJs("ArrowLeft", "ArrowLeft", 37) }
-            SoftKeyButton("↓") { sendKeyJs("ArrowDown", "ArrowDown", 40) }
-            SoftKeyButton("↑") { sendKeyJs("ArrowUp", "ArrowUp", 38) }
-            SoftKeyButton("→") { sendKeyJs("ArrowRight", "ArrowRight", 39) }
+            SoftKeyButton("C-c") {
+                if (state.webPtyEngine == 1) onSendWsInput("\u0003") else sendKeyJs("c", "KeyC", 67, ctrl = true)
+                ctrlArmed = false
+            }
+            SoftKeyButton("TAB") {
+                if (state.webPtyEngine == 1) onSendWsInput("\t") else sendKeyJs("Tab", "Tab", 9, ctrl = ctrlArmed)
+                ctrlArmed = false
+            }
+            SoftKeyButton("ESC") {
+                if (state.webPtyEngine == 1) onSendWsInput("\u001b") else sendKeyJs("Escape", "Escape", 27, ctrl = false)
+                ctrlArmed = false
+            }
+            SoftKeyButton("←") { if (state.webPtyEngine == 1) onSendWsInput("\u001b[D") else sendKeyJs("ArrowLeft", "ArrowLeft", 37) }
+            SoftKeyButton("↓") { if (state.webPtyEngine == 1) onSendWsInput("\u001b[B") else sendKeyJs("ArrowDown", "ArrowDown", 40) }
+            SoftKeyButton("↑") { if (state.webPtyEngine == 1) onSendWsInput("\u001b[A") else sendKeyJs("ArrowUp", "ArrowUp", 38) }
+            SoftKeyButton("→") { if (state.webPtyEngine == 1) onSendWsInput("\u001b[C") else sendKeyJs("ArrowRight", "ArrowRight", 39) }
             SoftKeyButton("/") { injectText("/") }
             SoftKeyButton("-") { injectText("-") }
             SoftKeyButton("|") { injectText("|") }
@@ -325,6 +609,7 @@ private fun SoftKeyButton(
 ) {
     Surface(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(8.dp),
         color = if (active) EmeraldOnline.copy(alpha = 0.28f) else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -334,7 +619,7 @@ private fun SoftKeyButton(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont, fontWeight = FontWeight.Bold),
             color = if (active) EmeraldOnline else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         )
     }
 }
@@ -485,7 +770,7 @@ private fun McpInspectorPane(
     state: ConsoleState,
     activeMcpUrl: String,
     config: RingConfig,
-    onSelectServer: (ServerKind, String) -> Unit,
+    onSelectServer: (ServerKind, String, String?) -> Unit,
     onFetchTools: () -> Unit,
     onSelectTool: (McpToolSchema) -> Unit,
     onCallTool: (String, String) -> Unit,
@@ -513,7 +798,7 @@ private fun McpInspectorPane(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Server Picker Chips
+        // Server Picker Chips (including Custom Endpoints from Settings)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -527,19 +812,27 @@ private fun McpInspectorPane(
                 ServerKind.CUSTOM to "Custom URL"
             ).forEach { (kind, label) ->
                 FilterChip(
-                    selected = state.mcpServerKind == kind,
-                    onClick = { onSelectServer(kind, customUrlDraft) },
+                    selected = state.mcpSelectedCustomId == null && state.mcpServerKind == kind,
+                    onClick = { onSelectServer(kind, customUrlDraft, null) },
                     label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+            config.customEndpoints.forEach { ep ->
+                FilterChip(
+                    selected = state.mcpSelectedCustomId == ep.id,
+                    onClick = { onSelectServer(ep.kind, ep.url, ep.id) },
+                    label = { Text(ep.name, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.testTag("mcp_custom_ep_${ep.id}")
                 )
             }
         }
 
-        if (state.mcpServerKind == ServerKind.CUSTOM) {
+        if (state.mcpServerKind == ServerKind.CUSTOM && state.mcpSelectedCustomId == null) {
             OutlinedTextField(
                 value = customUrlDraft,
                 onValueChange = {
                     customUrlDraft = it
-                    onSelectServer(ServerKind.CUSTOM, it)
+                    onSelectServer(ServerKind.CUSTOM, it, null)
                 },
                 label = { Text("Custom MCP Endpoint URL") },
                 placeholder = { Text("http://host:port/mcp") },

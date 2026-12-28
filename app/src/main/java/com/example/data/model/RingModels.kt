@@ -121,7 +121,9 @@ data class RingConfig(
     val customEndpoints: List<CustomEndpoint> = emptyList(),
     val amoledDarkMode: Boolean = true,
     val useDarkTheme: Boolean = true,
-    val confirmRebootActions: Boolean = true
+    val confirmRebootActions: Boolean = true,
+    val preferredAgentBackend: AgentBackend = AgentBackend.GEMINI,
+    val claudeWorkDir: String = "/home/dosa"
 ) {
     fun toJsonString(): String {
         val obj = JSONObject()
@@ -153,6 +155,8 @@ data class RingConfig(
         obj.put("amoledDarkMode", amoledDarkMode)
         obj.put("useDarkTheme", useDarkTheme)
         obj.put("confirmRebootActions", confirmRebootActions)
+        obj.put("preferredAgentBackend", preferredAgentBackend.name)
+        obj.put("claudeWorkDir", claudeWorkDir)
         return obj.toString(2)
     }
 
@@ -232,7 +236,11 @@ data class RingConfig(
                 customEndpoints = customEps,
                 amoledDarkMode = obj.optBoolean("amoledDarkMode", true),
                 useDarkTheme = obj.optBoolean("useDarkTheme", true),
-                confirmRebootActions = obj.optBoolean("confirmRebootActions", true)
+                confirmRebootActions = obj.optBoolean("confirmRebootActions", true),
+                preferredAgentBackend = runCatching {
+                    AgentBackend.valueOf(obj.optString("preferredAgentBackend", AgentBackend.GEMINI.name))
+                }.getOrDefault(AgentBackend.GEMINI),
+                claudeWorkDir = obj.optString("claudeWorkDir", "/home/dosa")
             )
         }
     }
@@ -356,16 +364,23 @@ data class TransferTask(
     val sourcePath: String,
     val targetNode: NodeId,
     val targetPath: String,
+    val targetDir: String = "",
     val totalBytes: Long,
     val transferredBytes: Long = 0L,
     val speedMBps: Double = 0.0,
     val routeUsed: String = "",
     val status: TransferStatus = TransferStatus.RUNNING,
     val message: String = "",
-    val startedAtMs: Long = System.currentTimeMillis()
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val isSaf: Boolean = false,
+    val safUriString: String? = null,
+    val isUriUpload: Boolean = false
 ) {
     val progress: Float
         get() = if (totalBytes > 0) (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+
+    val canRetry: Boolean
+        get() = status == TransferStatus.FAILED || status == TransferStatus.CANCELLED
 }
 
 @Entity(tableName = "macros")
@@ -424,4 +439,54 @@ data class ShellOutput(
     val routeUsed: String,
     val elapsedMs: Long,
     val base64Image: String? = null
+)
+
+enum class AgentBackend(val label: String, val subtitle: String) {
+    GEMINI("Gemini", "gemini-4-hydrogen • Firebase AI Logic"),
+    CLAUDE_CODE("Claude Code", "omarchy CLI • Claude Sign-In"),
+    CLAUDE_API("Claude API", "Direct Anthropic API")
+}
+
+data class AgentTraceStep(
+    val id: String,
+    val toolName: String,
+    val nodeLabel: String,
+    val routeUsed: String = "",
+    val argsSummary: String = "",
+    val outputPreview: String = "",
+    val base64Image: String? = null,
+    val elapsedMs: Long = 0L,
+    val success: Boolean = true,
+    val isRunning: Boolean = false
+)
+
+data class AgentMessage(
+    val id: String,
+    val role: String, // "user" | "assistant" | "error"
+    val text: String,
+    val backendUsed: AgentBackend? = null,
+    val modelDetail: String = "",
+    val steps: List<AgentTraceStep> = emptyList(),
+    val timestampMs: Long = System.currentTimeMillis(),
+    val isStreaming: Boolean = false
+)
+
+data class ClaudeAuthState(
+    val checked: Boolean = false,
+    val checking: Boolean = false,
+    val cliInstalled: Boolean = false,
+    val authenticated: Boolean = false,
+    val statusText: String = "Not checked yet"
+)
+
+enum class WsPtyStatus {
+    DISCONNECTED, CONNECTING, CONNECTED, ERROR
+}
+
+data class PtyHostOption(
+    val id: String,
+    val label: String,
+    val mode: String, // "local" | "ssh"
+    val target: String = "",
+    val port: Int = 22
 )

@@ -6,4 +6,6 @@
     <string name="nav_macros">Macros</string>
     <string name="nav_console">Console</string>
     <string name="nav_routes">Routes</string>
+    <string name="ask_ring">Ask Ring</string>
+    <string name="agent_mode_label">Agent</string>
 </resources>

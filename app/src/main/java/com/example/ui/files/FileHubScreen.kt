@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
@@ -42,7 +45,9 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
@@ -51,16 +56,20 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,7 +94,6 @@ import com.example.data.model.TransferStatus
 import com.example.data.model.TransferTask
 import com.example.state.FileBrowserState
 import com.example.ui.components.MonospaceOutputBox
-import com.example.ui.components.RingPanel
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.AmberPivot
 import com.example.ui.theme.CrimsonOffline
@@ -94,6 +102,7 @@ import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MonoFont
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FileHubScreen(
     state: FileBrowserState,
@@ -118,7 +127,9 @@ fun FileHubScreen(
     onPullAndShare: (FileEntry, Boolean) -> Unit,
     onUploadUri: (Uri, NodeId) -> Unit,
     onCancelTransfer: (String) -> Unit,
+    onRetryTransfer: (String) -> Unit,
     onClearFinishedTransfers: () -> Unit,
+    onOpenAskRing: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -130,6 +141,7 @@ fun FileHubScreen(
     var showMkdirDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var transferTarget by remember { mutableStateOf<FileEntry?>(null) }
+    var showQueueSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentNode) {
         if (state.entries[currentNode] == null && !state.loading) {
@@ -176,6 +188,18 @@ fun FileHubScreen(
             ) {
                 Text("File Hub", style = MaterialTheme.typography.headlineMedium)
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onOpenAskRing,
+                        modifier = Modifier.testTag("files_ask_ring_button")
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = "Ask Ring Agent", tint = EmeraldOnline)
+                    }
+                    IconButton(
+                        onClick = { showQueueSheet = true },
+                        modifier = Modifier.testTag("file_queue_button")
+                    ) {
+                        Icon(Icons.Rounded.Queue, contentDescription = "Open transfer queue", tint = AmberPivot)
+                    }
                     IconButton(
                         onClick = { pickUploadLauncher.launch(arrayOf("*/*")) },
                         modifier = Modifier.testTag("file_upload_button")
@@ -258,7 +282,9 @@ fun FileHubScreen(
             ) {
                 bookmarksFor(currentNode).forEach { bm ->
                     Surface(
-                        modifier = Modifier.clickable { onLoadPath(currentNode, bm) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onLoadPath(currentNode, bm) },
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -273,7 +299,9 @@ fun FileHubScreen(
                 }
                 if (currentNode == NodeId.S23) {
                     Surface(
-                        modifier = Modifier.clickable { safLauncher.launch(null) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { safLauncher.launch(null) },
                         shape = RoundedCornerShape(8.dp),
                         color = CyanLink.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, CyanLink.copy(alpha = 0.5f))
@@ -289,12 +317,14 @@ fun FileHubScreen(
                     }
                     if (!hasAllFilesAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         Surface(
-                            modifier = Modifier.clickable {
-                                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                                    data = Uri.parse("package:${context.packageName}")
-                                }
-                                runCatching { context.startActivity(intent) }
-                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                },
                             shape = RoundedCornerShape(8.dp),
                             color = AmberPivot.copy(alpha = 0.15f),
                             border = BorderStroke(1.dp, AmberPivot.copy(alpha = 0.6f))
@@ -311,7 +341,7 @@ fun FileHubScreen(
             }
         }
 
-        // Active Transfer Queue Drawer
+        // Inline Transfer Queue Strip (top 3) + Queue Drawer button
         AnimatedVisibility(visible = transfers.isNotEmpty()) {
             Column(
                 modifier = Modifier
@@ -326,16 +356,52 @@ fun FileHubScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "TRANSFERS (${transfers.count { it.status == TransferStatus.RUNNING }} active)",
+                        "TRANSFERS (${transfers.count { it.status == TransferStatus.RUNNING }} active / ${transfers.size} total)",
                         style = MaterialTheme.typography.labelSmall,
                         color = EmeraldOnline
                     )
-                    TextButton(onClick = onClearFinishedTransfers) {
-                        Text("Clear Done", style = MaterialTheme.typography.labelSmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { showQueueSheet = true },
+                            modifier = Modifier.testTag("open_full_queue_button")
+                        ) {
+                            Text("Queue (${transfers.size})", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                        }
+                        TextButton(onClick = onClearFinishedTransfers) {
+                            Text("Clear Done", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
                 transfers.take(3).forEach { task ->
-                    TransferRow(task = task, onCancel = { onCancelTransfer(task.id) })
+                    TransferRow(
+                        task = task,
+                        onCancel = { onCancelTransfer(task.id) },
+                        onRetry = { onRetryTransfer(task.id) },
+                        onShareLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                            {
+                                val localEntry = FileEntry(
+                                    node = NodeId.S23,
+                                    name = task.fileName,
+                                    fullPath = task.targetPath,
+                                    isDirectory = false,
+                                    sizeBytes = task.totalBytes
+                                )
+                                onPullAndShare(localEntry, false)
+                            }
+                        } else null,
+                        onOpenLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                            {
+                                val localEntry = FileEntry(
+                                    node = NodeId.S23,
+                                    name = task.fileName,
+                                    fullPath = task.targetPath,
+                                    isDirectory = false,
+                                    sizeBytes = task.totalBytes
+                                )
+                                onPullAndShare(localEntry, true)
+                            }
+                        } else null
+                    )
                 }
             }
         }
@@ -394,6 +460,103 @@ fun FileHubScreen(
                                 onOpenWith = { onPullAndShare(entry, true) },
                                 onRename = { renameTarget = entry },
                                 onDelete = { onDelete(entry) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full Transfer Queue Modal Drawer
+    if (showQueueSheet) {
+        BackHandler { showQueueSheet = false }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showQueueSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.75f)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Transfer Queue (${transfers.size})", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${transfers.count { it.status == TransferStatus.RUNNING }} active • ${transfers.count { it.canRetry }} retryable",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = onClearFinishedTransfers,
+                            enabled = transfers.any { it.status != TransferStatus.RUNNING },
+                            modifier = Modifier.testTag("queue_clear_done_button")
+                        ) {
+                            Text("Clear Done")
+                        }
+                        IconButton(onClick = { showQueueSheet = false }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close queue")
+                        }
+                    }
+                }
+
+                if (transfers.isEmpty()) {
+                    Box(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "No transfers in queue yet.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(transfers, key = { it.id }) { task ->
+                            TransferRow(
+                                task = task,
+                                onCancel = { onCancelTransfer(task.id) },
+                                onRetry = { onRetryTransfer(task.id) },
+                                onShareLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                                    {
+                                        val localEntry = FileEntry(
+                                            node = NodeId.S23,
+                                            name = task.fileName,
+                                            fullPath = task.targetPath,
+                                            isDirectory = false,
+                                            sizeBytes = task.totalBytes
+                                        )
+                                        onPullAndShare(localEntry, false)
+                                    }
+                                } else null,
+                                onOpenLocal = if (task.status == TransferStatus.COMPLETED && task.targetNode == NodeId.S23 && !task.targetPath.startsWith("content://")) {
+                                    {
+                                        val localEntry = FileEntry(
+                                            node = NodeId.S23,
+                                            name = task.fileName,
+                                            fullPath = task.targetPath,
+                                            isDirectory = false,
+                                            sizeBytes = task.totalBytes
+                                        )
+                                        onPullAndShare(localEntry, true)
+                                    }
+                                } else null
                             )
                         }
                     }
@@ -698,7 +861,13 @@ private fun FileEntryRow(
 }
 
 @Composable
-private fun TransferRow(task: TransferTask, onCancel: () -> Unit) {
+private fun TransferRow(
+    task: TransferTask,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onShareLocal: (() -> Unit)? = null,
+    onOpenLocal: (() -> Unit)? = null
+) {
     val accent = when (task.status) {
         TransferStatus.RUNNING -> CyanLink
         TransferStatus.COMPLETED -> EmeraldOnline
@@ -730,9 +899,28 @@ private fun TransferRow(task: TransferTask, onCancel: () -> Unit) {
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (task.status == TransferStatus.RUNNING) {
-                IconButton(onClick = onCancel) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Cancel transfer", tint = CrimsonOffline, modifier = Modifier.size(18.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (task.status == TransferStatus.RUNNING) {
+                    IconButton(onClick = onCancel) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel transfer", tint = CrimsonOffline, modifier = Modifier.size(18.dp))
+                    }
+                } else if (task.canRetry) {
+                    IconButton(
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("retry_transfer_${task.id}")
+                    ) {
+                        Icon(Icons.Rounded.Replay, contentDescription = "Retry transfer", tint = AmberPivot, modifier = Modifier.size(18.dp))
+                    }
+                }
+                if (onOpenLocal != null) {
+                    IconButton(onClick = onOpenLocal) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = "Open downloaded file", tint = CyanLink, modifier = Modifier.size(18.dp))
+                    }
+                }
+                if (onShareLocal != null) {
+                    IconButton(onClick = onShareLocal) {
+                        Icon(Icons.Rounded.Share, contentDescription = "Share downloaded file", tint = EmeraldOnline, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }

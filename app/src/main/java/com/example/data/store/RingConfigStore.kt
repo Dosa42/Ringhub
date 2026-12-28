@@ -13,6 +13,7 @@ private val Context.ringDataStore by preferencesDataStore(name = "ringhub_config
 class RingConfigStore(private val context: Context) {
     private val keyConfigJson = stringPreferencesKey("ring_config_json")
     private val keySafTreeUri = stringPreferencesKey("saf_tree_uri")
+    private val keyAnthropicApiKey = stringPreferencesKey("anthropic_api_key")
 
     val configFlow: Flow<RingConfig> = context.ringDataStore.data.map { prefs ->
         val raw = prefs[keyConfigJson]
@@ -25,6 +26,10 @@ class RingConfigStore(private val context: Context) {
 
     val safTreeUriFlow: Flow<String?> = context.ringDataStore.data.map { prefs ->
         prefs[keySafTreeUri]
+    }
+
+    val anthropicApiKeyFlow: Flow<String> = context.ringDataStore.data.map { prefs ->
+        prefs[keyAnthropicApiKey].orEmpty()
     }
 
     suspend fun saveConfig(config: RingConfig) {
@@ -48,6 +53,17 @@ class RingConfigStore(private val context: Context) {
                 prefs.remove(keySafTreeUri)
             } else {
                 prefs[keySafTreeUri] = uriString
+            }
+        }
+    }
+
+    suspend fun saveAnthropicApiKey(key: String) {
+        context.ringDataStore.edit { prefs ->
+            val trimmed = key.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(keyAnthropicApiKey)
+            } else {
+                prefs[keyAnthropicApiKey] = trimmed
             }
         }
     }

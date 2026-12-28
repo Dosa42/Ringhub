@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -23,8 +25,11 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,7 +50,10 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AgentBackend
 import com.example.data.model.NodeId
 import com.example.data.model.RingConfig
 import com.example.data.model.ServerKind
@@ -57,11 +65,14 @@ import com.example.ui.theme.CrimsonOffline
 import com.example.ui.theme.CyanLink
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MonoFont
+import com.example.ui.theme.VioletMcp
 
 @Composable
 fun RoutesSettingsScreen(
     config: RingConfig,
+    anthropicApiKey: String,
     onUpdateConfig: ((RingConfig) -> RingConfig) -> Unit,
+    onSaveAnthropicApiKey: (String) -> Unit,
     onMoveRoutePriority: (NodeId, String, Int) -> Unit,
     onUpdateRouteEntry: (NodeId, TransportRoute) -> Unit,
     onAddCustomEndpoint: (String, String, ServerKind) -> Unit,
@@ -86,6 +97,9 @@ fun RoutesSettingsScreen(
     var dlS23 by remember(config.defaultS23DownloadDir) { mutableStateOf(config.defaultS23DownloadDir) }
     var dlPc by remember(config.defaultPcDownloadDir) { mutableStateOf(config.defaultPcDownloadDir) }
     var dlA8 by remember(config.defaultA8DownloadDir) { mutableStateOf(config.defaultA8DownloadDir) }
+    var claudeWorkDir by remember(config.claudeWorkDir) { mutableStateOf(config.claudeWorkDir) }
+    var anthropicKeyDraft by remember(anthropicApiKey) { mutableStateOf(anthropicApiKey) }
+    var showAnthropicKey by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -104,6 +118,82 @@ fun RoutesSettingsScreen(
                 }
                 IconButton(onClick = onResetDefaults) {
                     Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset defaults", tint = AmberPivot)
+                }
+            }
+        }
+
+        // AI Agent & Claude Settings
+        item {
+            RingPanel(borderColor = VioletMcp.copy(alpha = 0.45f)) {
+                Text("AI AGENT & CLAUDE", style = MaterialTheme.typography.labelSmall, color = VioletMcp)
+                Text(
+                    "Default Agent Backend",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AgentBackend.entries.forEach { backend ->
+                        FilterChip(
+                            selected = config.preferredAgentBackend == backend,
+                            onClick = {
+                                onUpdateConfig { it.copy(preferredAgentBackend = backend) }
+                            },
+                            label = { Text(backend.label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.testTag("settings_backend_${backend.name.lowercase()}")
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = claudeWorkDir,
+                    onValueChange = { claudeWorkDir = it },
+                    label = { Text("Claude Code Working Directory (PC)") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = anthropicKeyDraft,
+                    onValueChange = { anthropicKeyDraft = it },
+                    label = { Text("Optional Anthropic API Key (off-PC fallback)") },
+                    placeholder = { Text("sk-ant-...") },
+                    textStyle = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFont),
+                    visualTransformation = if (showAnthropicKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showAnthropicKey = !showAnthropicKey }) {
+                            Icon(
+                                imageVector = if (showAnthropicKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showAnthropicKey) "Hide API key" else "Show API key"
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_anthropic_key_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onUpdateConfig { it.copy(claudeWorkDir = claudeWorkDir.trim().ifBlank { "/home/dosa" }) }
+                        },
+                        modifier = Modifier.weight(1f).testTag("save_claude_workdir_button")
+                    ) {
+                        Text("Save WorkDir")
+                    }
+                    Button(
+                        onClick = { onSaveAnthropicApiKey(anthropicKeyDraft) },
+                        modifier = Modifier.weight(1f).testTag("save_anthropic_key_button")
+                    ) {
+                        Text("Save API Key")
+                    }
                 }
             }
         }

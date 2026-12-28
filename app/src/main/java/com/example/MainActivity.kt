@@ -47,11 +47,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.ai.configureAppCheck
 import com.example.state.RingHubViewModel
+import com.example.ui.agent.AskRingBottomSheet
 import com.example.ui.console.ConsoleScreen
 import com.example.ui.files.FileHubScreen
 import com.example.ui.macros.MacrosScreen
@@ -80,6 +83,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
 
         val networkMonitor = (application as RingHubApp).container.networkMonitor
@@ -92,9 +96,15 @@ class MainActivity : ComponentActivity() {
             val macros by viewModel.macros.collectAsStateWithLifecycle()
             val macroDeck by viewModel.macroDeck.collectAsStateWithLifecycle()
             val console by viewModel.console.collectAsStateWithLifecycle()
+            val agent by viewModel.agent.collectAsStateWithLifecycle()
+            val anthropicApiKey by viewModel.anthropicApiKey.collectAsStateWithLifecycle()
             val history by viewModel.shellHistory.collectAsStateWithLifecycle()
             val safTreeUri by viewModel.safTreeUri.collectAsStateWithLifecycle()
             val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+            val wsPtyStatus by viewModel.wsPtyStatus.collectAsStateWithLifecycle()
+            val wsPtyOutput by viewModel.wsPtyOutput.collectAsStateWithLifecycle()
+            val wsPtyError by viewModel.wsPtyError.collectAsStateWithLifecycle()
+            val wsPtyActiveEndpoint by viewModel.wsPtyActiveEndpoint.collectAsStateWithLifecycle()
 
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
@@ -119,12 +129,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val navController = rememberNavController()
+            val navigateToTab: (RingTab) -> Unit = { targetTab ->
+                navController.navigate(targetTab.route) {
+                    popUpTo(navController.graph.findStartDestination().id) {
+                        saveState = true
+                    }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            }
+
             RingHubTheme(
                 amoledMode = config.amoledDarkMode,
                 darkTheme = config.useDarkTheme
             ) {
                 RingHubNavShell(
+                    navController = navController,
                     snackbarHostState = snackbarHostState,
+                    onSelectTab = navigateToTab,
                     content = { tab, modifier ->
                         when (tab) {
                             RingTab.RING -> RingDashboardScreen(
@@ -138,6 +161,11 @@ class MainActivity : ComponentActivity() {
                                 onTailscaleServe = viewModel::setTailscaleServe,
                                 onControlNgrok = viewModel::controlNgrokAgent,
                                 onControlA8Daemon = viewModel::controlA8Daemon,
+                                onOpenAskRing = { viewModel.openAskRingSheet() },
+                                onOpenSshInPty = { host ->
+                                    viewModel.launchSshInPty(host)
+                                    navigateToTab(RingTab.CONSOLE)
+                                },
                                 modifier = modifier
                             )
                             RingTab.FILES -> FileHubScreen(
@@ -163,7 +191,9 @@ class MainActivity : ComponentActivity() {
                                 onPullAndShare = viewModel::pullAndShare,
                                 onUploadUri = viewModel::uploadUriToTarget,
                                 onCancelTransfer = viewModel::cancelTransfer,
+                                onRetryTransfer = viewModel::retryTransfer,
                                 onClearFinishedTransfers = viewModel::clearFinishedTransfers,
+                                onOpenAskRing = { viewModel.openAskRingSheet() },
                                 modifier = modifier
                             )
                             RingTab.MACROS -> MacrosScreen(
@@ -175,15 +205,38 @@ class MainActivity : ComponentActivity() {
                                 onDeleteMacro = viewModel::deleteMacro,
                                 onDismissDrawer = viewModel::dismissMacroDrawer,
                                 onWritePcClipboard = viewModel::writePcClipboard,
+                                onOpenAskRing = { viewModel.openAskRingSheet() },
                                 modifier = modifier
                             )
                             RingTab.CONSOLE -> ConsoleScreen(
                                 state = console,
+                                agentState = agent,
                                 config = config,
                                 activeWebPtyUrl = viewModel.activeWebPtyUrl(),
                                 activeMcpUrl = viewModel.currentMcpServerUrl(),
                                 shellHistory = history,
+                                wsPtyStatus = wsPtyStatus,
+                                wsPtyOutput = wsPtyOutput,
+                                wsPtyError = wsPtyError,
+                                wsPtyActiveEndpoint = wsPtyActiveEndpoint,
                                 onSelectMode = viewModel::setConsoleMode,
+                                onSelectAgentBackend = viewModel::selectAgentBackend,
+                                onRefreshClaudeAuth = viewModel::refreshClaudeAuth,
+                                onLaunchClaudeSignIn = {
+                                    viewModel.launchCommandInWebPty("claude auth login\n")
+                                },
+                                onSendAgentPrompt = viewModel::sendAgentMessage,
+                                onStopAgentRun = viewModel::stopAgentRun,
+                                onClearAgentChat = viewModel::clearAgentChat,
+                                onSelectWebPtyEngine = viewModel::selectWebPtyEngine,
+                                onSelectWebPtyEndpoint = viewModel::selectWebPtyEndpoint,
+                                onSelectPtyHost = viewModel::selectPtyHost,
+                                onRefreshPtyHosts = viewModel::refreshPtyHosts,
+                                onClearPendingWebPtyCommand = viewModel::clearPendingWebPtyCommand,
+                                onConnectWsPty = viewModel::connectWsPty,
+                                onDisconnectWsPty = viewModel::disconnectWsPty,
+                                onSendWsPtyInput = viewModel::sendWsPtyInput,
+                                onClearWsPtyOutput = viewModel::clearWsPtyOutput,
                                 onSelectShellTarget = viewModel::setShellTarget,
                                 onRunShell = viewModel::runShellCommand,
                                 onClearHistory = viewModel::clearShellHistory,
@@ -195,7 +248,9 @@ class MainActivity : ComponentActivity() {
                             )
                             RingTab.ROUTES -> RoutesSettingsScreen(
                                 config = config,
+                                anthropicApiKey = anthropicApiKey,
                                 onUpdateConfig = viewModel::updateConfig,
+                                onSaveAnthropicApiKey = viewModel::saveAnthropicApiKey,
                                 onMoveRoutePriority = viewModel::moveRoutePriority,
                                 onUpdateRouteEntry = viewModel::updateRouteEntry,
                                 onAddCustomEndpoint = viewModel::addCustomEndpoint,
@@ -208,6 +263,28 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 )
+
+                if (agent.askSheetVisible) {
+                    AskRingBottomSheet(
+                        state = agent,
+                        onDismiss = viewModel::dismissAskRingSheet,
+                        onOpenFullConsole = {
+                            viewModel.dismissAskRingSheet()
+                            viewModel.setConsoleMode(0)
+                            navigateToTab(RingTab.CONSOLE)
+                        },
+                        onSelectBackend = viewModel::selectAgentBackend,
+                        onRefreshClaudeAuth = viewModel::refreshClaudeAuth,
+                        onLaunchClaudeSignIn = {
+                            viewModel.dismissAskRingSheet()
+                            viewModel.launchCommandInWebPty("claude auth login\n")
+                            navigateToTab(RingTab.CONSOLE)
+                        },
+                        onSendPrompt = viewModel::sendAgentMessage,
+                        onStopRun = viewModel::stopAgentRun,
+                        onClearChat = viewModel::clearAgentChat
+                    )
+                }
             }
         }
     }
@@ -215,10 +292,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun RingHubNavShell(
+    navController: NavHostController,
     snackbarHostState: SnackbarHostState,
+    onSelectTab: (RingTab) -> Unit,
     content: @Composable (RingTab, Modifier) -> Unit
 ) {
-    val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
 
@@ -238,15 +316,7 @@ private fun RingHubNavShell(
                     val label = stringResource(tab.labelRes)
                     NavigationBarItem(
                         selected = selected,
-                        onClick = {
-                            navController.navigate(tab.route) {
-                                popUpTo(navController.graph.findStartDestination().id) {
-                                    saveState = true
-                                }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
+                        onClick = { onSelectTab(tab) },
                         icon = {
                             Icon(
                                 imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,

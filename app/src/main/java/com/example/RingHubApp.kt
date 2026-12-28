@@ -1,10 +1,12 @@
 package com.example
 
 import android.app.Application
+import com.example.data.ai.RingAgentEngine
 import com.example.data.mcp.McpClient
 import com.example.data.mcp.RingRepository
 import com.example.data.network.NetworkMonitor
 import com.example.data.network.TransportRouter
+import com.example.data.network.WsPtyClient
 import com.example.data.store.MacroRepository
 import com.example.data.store.RingConfigStore
 import com.example.data.store.RingDatabase
@@ -19,6 +21,8 @@ class AppContainer(app: Application) {
     val mcpClient = McpClient()
     val ringRepository = RingRepository(mcpClient, transportRouter)
     val transferManager = FileTransferManager(app, ringRepository)
+    val agentEngine = RingAgentEngine(ringRepository, transferManager)
+    val wsPtyClient = WsPtyClient()
 }
 
 class RingHubApp : Application() {

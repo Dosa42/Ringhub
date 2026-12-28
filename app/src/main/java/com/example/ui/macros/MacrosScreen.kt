@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
@@ -73,6 +74,7 @@ fun MacrosScreen(
     onDeleteMacro: (MacroEntity) -> Unit,
     onDismissDrawer: () -> Unit,
     onWritePcClipboard: (String) -> Unit,
+    onOpenAskRing: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -99,12 +101,20 @@ fun MacrosScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Macro Deck", style = MaterialTheme.typography.headlineMedium)
                         Text("One-tap unrestricted ring actions", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    TextButton(onClick = { showClipboardWrite = true }) {
-                        Text("Push Clipboard", color = CyanLink)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onOpenAskRing,
+                            modifier = Modifier.testTag("macros_ask_ring_button")
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Ask Ring Agent", tint = EmeraldOnline)
+                        }
+                        TextButton(onClick = { showClipboardWrite = true }) {
+                            Text("Push Clipboard", color = CyanLink)
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

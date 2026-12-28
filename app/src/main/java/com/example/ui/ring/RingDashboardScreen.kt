@@ -1,5 +1,6 @@
 package com.example.ui.ring
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -7,9 +8,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,12 +23,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoMode
-import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -32,18 +38,24 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +74,7 @@ import com.example.data.model.RouteKind
 import com.example.data.model.ServiceStatusItem
 import com.example.state.RingDashboardState
 import com.example.ui.components.KeyValueMonoRow
+import com.example.ui.components.MonospaceOutputBox
 import com.example.ui.components.RingPanel
 import com.example.ui.components.RingTriangleCard
 import com.example.ui.components.StatusDot
@@ -73,7 +86,15 @@ import com.example.ui.theme.CrimsonOffline
 import com.example.ui.theme.CyanLink
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MonoFont
+import com.example.ui.theme.VioletMcp
 
+private enum class InspectorTab(val label: String) {
+    SSH("SSH Hosts"),
+    ADB("ADB Devices"),
+    RAW("Raw JSON")
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RingDashboardScreen(
     state: RingDashboardState,
@@ -86,9 +107,12 @@ fun RingDashboardScreen(
     onTailscaleServe: (String) -> Unit,
     onControlNgrok: (Boolean) -> Unit,
     onControlA8Daemon: (String, String) -> Unit,
+    onOpenAskRing: () -> Unit,
+    onOpenSshInPty: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var routeDialogNode by remember { mutableStateOf<NodeId?>(null) }
+    var inspectorTarget by remember { mutableStateOf<Pair<NodeId, InspectorTab>?>(null) }
 
     val onlineCount = 1 +
         (if (state.pcRoute.isOnline) 1 else 0) +
@@ -118,22 +142,40 @@ fun RingDashboardScreen(
                         color = if (onlineCount == 3) EmeraldOnline else AmberPivot
                     )
                 }
-                IconButton(
-                    onClick = onRefresh,
-                    modifier = Modifier.testTag("ring_refresh_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (state.isProbing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = EmeraldOnline
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Re-probe ring",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+                    FilledTonalButton(
+                        onClick = onOpenAskRing,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = EmeraldOnline.copy(alpha = 0.16f),
+                            contentColor = EmeraldOnline
+                        ),
+                        modifier = Modifier.testTag("ring_ask_agent_button")
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Ask Ring", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.testTag("ring_refresh_button")
+                    ) {
+                        if (state.isProbing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = EmeraldOnline
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Re-probe ring",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
@@ -309,6 +351,33 @@ fun RingDashboardScreen(
                     }
                 }
 
+                // Tappable SSH Hosts discovered from snapshot / aliases
+                val allSshHosts = (state.pcHealth.sshHosts + config.sshAliases.keys).distinct()
+                if (allSshHosts.isNotEmpty()) {
+                    Text("SSH TARGETS (TAP TO LAUNCH PTY)", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        allSshHosts.forEach { host ->
+                            AssistChip(
+                                onClick = { onOpenSshInPty(host) },
+                                label = {
+                                    Text(
+                                        "ssh $host",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                                        color = CyanLink
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = CyanLink, modifier = Modifier.size(14.dp))
+                                },
+                                modifier = Modifier.testTag("ssh_chip_$host")
+                            )
+                        }
+                    }
+                }
+
                 // Active ngrok tunnels list
                 if (state.pcHealth.ngrokTunnels.isNotEmpty()) {
                     Text("ACTIVE NGROK TUNNELS", style = MaterialTheme.typography.labelSmall, color = AmberPivot)
@@ -340,13 +409,21 @@ fun RingDashboardScreen(
                     )
                 }
 
-                // Quick Gateway Buttons (ngrok + Tailscale Serve/Funnel)
+                // Quick Gateway Buttons (ngrok + Tailscale Serve/Funnel + Diagnostics Inspector)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    OutlinedButton(
+                        onClick = { inspectorTarget = NodeId.PC to InspectorTab.SSH },
+                        modifier = Modifier.testTag("pc_inspector_button")
+                    ) {
+                        Icon(Icons.Rounded.DataObject, contentDescription = null, modifier = Modifier.size(15.dp), tint = VioletMcp)
+                        Spacer(Modifier.width(5.dp))
+                        Text("Inspect JSON / ADB", style = MaterialTheme.typography.labelMedium, color = VioletMcp)
+                    }
                     OutlinedButton(onClick = { onControlNgrok(true) }) {
                         Text("Start ngrok", style = MaterialTheme.typography.labelMedium)
                     }
@@ -433,6 +510,28 @@ fun RingDashboardScreen(
                         )
                     }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { inspectorTarget = NodeId.A8 to InspectorTab.ADB },
+                        modifier = Modifier.testTag("a8_inspector_adb_button")
+                    ) {
+                        Icon(Icons.Rounded.Cable, contentDescription = null, modifier = Modifier.size(15.dp), tint = CyanLink)
+                        Spacer(Modifier.width(5.dp))
+                        Text("ADB Detail", style = MaterialTheme.typography.labelMedium, color = CyanLink)
+                    }
+                    OutlinedButton(
+                        onClick = { inspectorTarget = NodeId.A8 to InspectorTab.RAW },
+                        modifier = Modifier.testTag("a8_inspector_raw_button")
+                    ) {
+                        Icon(Icons.Rounded.DataObject, contentDescription = null, modifier = Modifier.size(15.dp), tint = VioletMcp)
+                        Spacer(Modifier.width(5.dp))
+                        Text("Raw JSON", style = MaterialTheme.typography.labelMedium, color = VioletMcp)
+                    }
+                }
             }
         }
     }
@@ -452,6 +551,142 @@ fun RingDashboardScreen(
                 routeDialogNode = null
             }
         )
+    }
+
+    inspectorTarget?.let { (initialNode, initialTab) ->
+        NodeInspectorSheet(
+            initialNode = initialNode,
+            initialTab = initialTab,
+            state = state,
+            config = config,
+            onDismiss = { inspectorTarget = null },
+            onLaunchSsh = { host ->
+                inspectorTarget = null
+                onOpenSshInPty(host)
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun NodeInspectorSheet(
+    initialNode: NodeId,
+    initialTab: InspectorTab,
+    state: RingDashboardState,
+    config: RingConfig,
+    onDismiss: () -> Unit,
+    onLaunchSsh: (String) -> Unit
+) {
+    BackHandler(onBack = onDismiss)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedNode by remember(initialNode) { mutableStateOf(initialNode) }
+    var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.78f)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Node Diagnostics Inspector", style = MaterialTheme.typography.titleMedium)
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close inspector")
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(NodeId.PC, NodeId.A8).forEach { node ->
+                    FilterChip(
+                        selected = selectedNode == node,
+                        onClick = { selectedNode = node },
+                        label = { Text(node.displayName, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                InspectorTab.entries.forEach { tab ->
+                    FilterChip(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (selectedTab) {
+                    InspectorTab.SSH -> {
+                        val hosts = (state.pcHealth.sshHosts + config.sshAliases.keys).distinct()
+                        Text("DISCOVERED SSH HOSTS & ALIASES", style = MaterialTheme.typography.labelSmall, color = CyanLink)
+                        if (hosts.isEmpty()) {
+                            Text("No SSH hosts reported yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                hosts.forEach { host ->
+                                    AssistChip(
+                                        onClick = { onLaunchSsh(host) },
+                                        label = {
+                                            val aliasTarget = config.sshAliases[host]
+                                            Text(
+                                                if (aliasTarget != null) "$host ($aliasTarget)" else host,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont)
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.Terminal, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(15.dp))
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    InspectorTab.ADB -> {
+                        val adbText = if (selectedNode == NodeId.PC) {
+                            state.pcHealth.adbDevicesRaw.ifBlank { "No ADB devices output captured from PC." }
+                        } else {
+                            state.a8Health.adbDevices.ifBlank { "No ADB devices output captured from Galaxy A8." }
+                        }
+                        MonospaceOutputBox(
+                            title = "${selectedNode.shortLabel} ADB DEVICES",
+                            text = adbText,
+                            maxHeight = 420.dp
+                        )
+                    }
+                    InspectorTab.RAW -> {
+                        val rawJson = if (selectedNode == NodeId.PC) {
+                            state.pcHealth.rawSnapshotJson.ifBlank { "No rawSnapshotJson captured from PC yet." }
+                        } else {
+                            state.a8Health.rawRingJson.ifBlank { "No rawRingJson captured from Galaxy A8 yet." }
+                        }
+                        MonospaceOutputBox(
+                            title = "${selectedNode.shortLabel} RAW SNAPSHOT JSON",
+                            text = rawJson,
+                            maxHeight = 440.dp
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
