@@ -45,7 +45,9 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,6 +87,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
+import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.state.AgentUiState
 import com.example.ui.components.StatusDot
 import com.example.ui.theme.AmberPivot
@@ -105,9 +108,14 @@ private val starterPrompts = listOf(
 fun AgentPane(
     state: AgentUiState,
     seedPrompt: String = "",
+    anthropicKeyConfigured: Boolean = false,
     onSelectBackend: (AgentBackend) -> Unit,
     onSelectNvidiaModel: (String) -> Unit,
     onRefreshNvidiaModels: () -> Unit,
+    onSelectClaudeModel: (String) -> Unit = {},
+    onRefreshClaudeOAuth: () -> Unit = {},
+    onSyncClaudeOAuthToPc: () -> Unit = {},
+    onOpenRoutesSettings: () -> Unit = {},
     onRefreshClaudeAuth: () -> Unit,
     onLaunchClaudeSignIn: () -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -314,9 +322,134 @@ fun AgentPane(
             }
         }
 
+        // Claude API OAuth / Key Status & Model Selector
+        if (state.selectedBackend == AgentBackend.CLAUDE_API) {
+            val oauth = state.claudeOAuth
+            val creds = oauth.credentials
+            val accent = when {
+                oauth.lastError != null -> CrimsonOffline
+                creds != null && !creds.isExpired() -> EmeraldOnline
+                creds != null -> AmberPivot
+                anthropicKeyConfigured -> CyanLink
+                else -> AmberPivot
+            }
+            val titleText = when {
+                creds != null -> "${creds.tierDisplayLabel()} • OAuth"
+                anthropicKeyConfigured -> "Claude API • API Key"
+                else -> "Claude Auth Needed"
+            }
+            val subText = when {
+                oauth.lastError != null -> oauth.lastError
+                creds != null -> "${creds.expirySummary()} • ${creds.source.label}"
+                anthropicKeyConfigured -> "Using Anthropic API Key from Settings"
+                else -> "Import .credentials.json or set API key in Routes & Settings"
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = accent.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatusDot(accent, size = 7.dp)
+                            Column {
+                                Text(
+                                    text = titleText,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = accent
+                                )
+                                Text(
+                                    text = subText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (creds != null) {
+                                IconButton(
+                                    onClick = onRefreshClaudeOAuth,
+                                    enabled = !oauth.isRefreshing,
+                                    modifier = Modifier.testTag("claude_oauth_refresh_button")
+                                ) {
+                                    if (oauth.isRefreshing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = accent
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Rounded.Refresh,
+                                            contentDescription = "Refresh Claude OAuth token",
+                                            tint = accent,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onOpenRoutesSettings,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("claude_oauth_setup_button")
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Settings,
+                                        contentDescription = null,
+                                        tint = accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Setup", style = MaterialTheme.typography.labelSmall, color = accent)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        DEFAULT_CLAUDE_API_MODELS.forEach { modelId ->
+                            FilterChip(
+                                selected = state.selectedClaudeModel == modelId,
+                                onClick = { onSelectClaudeModel(modelId) },
+                                label = {
+                                    Text(
+                                        modelId,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont)
+                                    )
+                                },
+                                modifier = Modifier.testTag("claude_chip_${modelId}")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Claude Code Auth Status Banner when CLAUDE_CODE is active
         if (state.selectedBackend == AgentBackend.CLAUDE_CODE) {
             val auth = state.claudeAuth
+            val hasOAuth = state.claudeOAuth.credentials != null
             val bannerColor = when {
                 !auth.checked -> CyanLink
                 auth.authenticated -> EmeraldOnline
@@ -328,33 +461,36 @@ fun AgentPane(
                 color = bannerColor.copy(alpha = 0.10f),
                 border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.45f))
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        StatusDot(bannerColor, size = 7.dp)
-                        Column {
-                            Text(
-                                text = "Claude Code CLI",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = bannerColor
-                            )
-                            Text(
-                                text = if (auth.checking) "Checking claude auth status on omarchy..." else auth.statusText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatusDot(bannerColor, size = 7.dp)
+                            Column {
+                                Text(
+                                    text = "Claude Code CLI",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = bannerColor
+                                )
+                                Text(
+                                    text = if (auth.checking) "Checking claude auth status on omarchy..." else auth.statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = onRefreshClaudeAuth,
                             enabled = !auth.checking,
@@ -372,6 +508,44 @@ fun AgentPane(
                                     contentDescription = "Refresh Claude CLI auth",
                                     tint = bannerColor,
                                     modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasOAuth) {
+                            OutlinedButton(
+                                onClick = onSyncClaudeOAuthToPc,
+                                enabled = !state.claudeOAuth.isSyncingPc,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                border = BorderStroke(1.dp, CyanLink.copy(alpha = 0.6f)),
+                                modifier = Modifier.testTag("claude_code_sync_oauth_button")
+                            ) {
+                                if (state.claudeOAuth.isSyncingPc) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = CyanLink
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Rounded.Sync,
+                                        contentDescription = null,
+                                        tint = CyanLink,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    "Sync OAuth to PC",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanLink
                                 )
                             }
                         }
@@ -779,11 +953,16 @@ private fun AgentTraceStepCard(step: AgentTraceStep) {
 @Composable
 fun AskRingBottomSheet(
     state: AgentUiState,
+    anthropicKeyConfigured: Boolean = false,
     onDismiss: () -> Unit,
     onOpenFullConsole: () -> Unit,
     onSelectBackend: (AgentBackend) -> Unit,
     onSelectNvidiaModel: (String) -> Unit,
     onRefreshNvidiaModels: () -> Unit,
+    onSelectClaudeModel: (String) -> Unit = {},
+    onRefreshClaudeOAuth: () -> Unit = {},
+    onSyncClaudeOAuthToPc: () -> Unit = {},
+    onOpenRoutesSettings: () -> Unit = {},
     onRefreshClaudeAuth: () -> Unit,
     onLaunchClaudeSignIn: () -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -846,9 +1025,14 @@ fun AskRingBottomSheet(
             AgentPane(
                 state = state,
                 seedPrompt = state.askSheetSeed,
+                anthropicKeyConfigured = anthropicKeyConfigured,
                 onSelectBackend = onSelectBackend,
                 onSelectNvidiaModel = onSelectNvidiaModel,
                 onRefreshNvidiaModels = onRefreshNvidiaModels,
+                onSelectClaudeModel = onSelectClaudeModel,
+                onRefreshClaudeOAuth = onRefreshClaudeOAuth,
+                onSyncClaudeOAuthToPc = onSyncClaudeOAuthToPc,
+                onOpenRoutesSettings = onOpenRoutesSettings,
                 onRefreshClaudeAuth = onRefreshClaudeAuth,
                 onLaunchClaudeSignIn = onLaunchClaudeSignIn,
                 onSendPrompt = onSendPrompt,

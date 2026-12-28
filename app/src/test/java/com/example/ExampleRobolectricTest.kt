@@ -2,8 +2,11 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.model.ClaudeOAuthCredentials
+import com.example.data.model.ClaudeOAuthSource
 import com.example.data.model.RingConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,5 +32,37 @@ class ExampleRobolectricTest {
     assertEquals(cfg.a8Routes.size, roundTrip.a8Routes.size)
     assertEquals(8766, roundTrip.pcTunnelHubPort)
     assertEquals(7682, roundTrip.a8McpPort)
+    assertEquals(cfg.claudeApiModelId, roundTrip.claudeApiModelId)
+  }
+
+  @Test
+  fun `claudeOAuth parser handles nested credentials and expiry helpers`() {
+    val sampleJson = """
+      {
+        "claudeAiOauth": {
+          "accessToken": "sk-ant-oat01-test-access",
+          "refreshToken": "sk-ant-ort01-test-refresh",
+          "expiresAt": 2000000000000,
+          "refreshTokenExpiresAt": 2005000000000,
+          "scopes": ["user:inference", "user:profile"],
+          "subscriptionType": "max",
+          "rateLimitTier": "default_claude_max_20x"
+        }
+      }
+    """.trimIndent()
+
+    val parsed = ClaudeOAuthCredentials.parseFlexible(sampleJson, ClaudeOAuthSource.IMPORTED).getOrThrow()
+    assertEquals("sk-ant-oat01-test-access", parsed.accessToken)
+    assertEquals("sk-ant-ort01-test-refresh", parsed.refreshToken)
+    assertEquals("Claude Max 20x", parsed.tierDisplayLabel())
+    assertFalse(parsed.isExpired(1999999000000L))
+    assertTrue(parsed.needsRefresh(1999999800000L))
+    assertTrue(parsed.isExpired(2000000000001L))
+
+    val exported = parsed.toCredentialsFileJson()
+    val roundTrip = ClaudeOAuthCredentials.parseFlexible(exported, ClaudeOAuthSource.PC_SYNC).getOrThrow()
+    assertEquals(parsed.accessToken, roundTrip.accessToken)
+    assertEquals(parsed.refreshToken, roundTrip.refreshToken)
+    assertEquals(listOf("user:inference", "user:profile"), roundTrip.scopes)
   }
 }

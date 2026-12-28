@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.mcp.McpClient
 import com.example.data.mcp.RingRepository
+import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
 import com.example.data.model.RingConfig
 import com.example.data.network.TransportRouter
 import org.junit.Assert.*
@@ -18,6 +19,7 @@ class ExampleUnitTest {
     assertEquals("https://qualifier-sly-dingo.ngrok-free.dev", cfg.pcRoutes[3].host)
     assertEquals("100.119.161.87", cfg.a8Routes[0].host)
     assertEquals("https://hexagon-caddie-scarf.ngrok-free.dev", cfg.a8Routes[3].host)
+    assertEquals(DEFAULT_CLAUDE_API_MODEL, cfg.claudeApiModelId)
   }
 
   @Test

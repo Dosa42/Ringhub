@@ -124,7 +124,8 @@ data class RingConfig(
     val confirmRebootActions: Boolean = true,
     val preferredAgentBackend: AgentBackend = AgentBackend.GEMINI,
     val claudeWorkDir: String = "/home/dosa",
-    val nvidiaModelId: String = DEFAULT_NVIDIA_MODEL
+    val nvidiaModelId: String = DEFAULT_NVIDIA_MODEL,
+    val claudeApiModelId: String = DEFAULT_CLAUDE_API_MODEL
 ) {
     fun toJsonString(): String {
         val obj = JSONObject()
@@ -159,6 +160,7 @@ data class RingConfig(
         obj.put("preferredAgentBackend", preferredAgentBackend.name)
         obj.put("claudeWorkDir", claudeWorkDir)
         obj.put("nvidiaModelId", nvidiaModelId)
+        obj.put("claudeApiModelId", claudeApiModelId)
         return obj.toString(2)
     }
 
@@ -243,7 +245,8 @@ data class RingConfig(
                     AgentBackend.valueOf(obj.optString("preferredAgentBackend", AgentBackend.GEMINI.name))
                 }.getOrDefault(AgentBackend.GEMINI),
                 claudeWorkDir = obj.optString("claudeWorkDir", "/home/dosa"),
-                nvidiaModelId = obj.optString("nvidiaModelId", DEFAULT_NVIDIA_MODEL).ifBlank { DEFAULT_NVIDIA_MODEL }
+                nvidiaModelId = obj.optString("nvidiaModelId", DEFAULT_NVIDIA_MODEL).ifBlank { DEFAULT_NVIDIA_MODEL },
+                claudeApiModelId = obj.optString("claudeApiModelId", DEFAULT_CLAUDE_API_MODEL).ifBlank { DEFAULT_CLAUDE_API_MODEL }
             )
         }
     }
@@ -455,11 +458,20 @@ val DEFAULT_NVIDIA_MODELS = listOf(
     "mistralai/mistral-large-2-instruct"
 )
 
+const val DEFAULT_CLAUDE_API_MODEL = "claude-sonnet-4-6"
+
+val DEFAULT_CLAUDE_API_MODELS = listOf(
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "claude-haiku-4-5",
+    "claude-sonnet-4-20250514"
+)
+
 enum class AgentBackend(val label: String, val subtitle: String) {
     GEMINI("Gemini", "gemini-4-hydrogen • Firebase AI Logic"),
     NVIDIA("NVIDIA", "NIM Cloud • Secret Store Key"),
     CLAUDE_CODE("Claude Code", "omarchy CLI • Claude Sign-In"),
-    CLAUDE_API("Claude API", "Direct Anthropic API")
+    CLAUDE_API("Claude API", "Anthropic OAuth / API")
 }
 
 data class AgentTraceStep(
@@ -492,6 +504,135 @@ data class ClaudeAuthState(
     val cliInstalled: Boolean = false,
     val authenticated: Boolean = false,
     val statusText: String = "Not checked yet"
+)
+
+enum class ClaudeOAuthSource(val label: String) {
+    IMPORTED("Imported JSON"),
+    SECRETS("AI Studio Secrets"),
+    PC_SYNC("Pulled from omarchy"),
+    REFRESHED("OAuth Refreshed")
+}
+
+data class ClaudeOAuthCredentials(
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresAtMs: Long,
+    val refreshTokenExpiresAtMs: Long = 0L,
+    val scopes: List<String> = emptyList(),
+    val subscriptionType: String = "",
+    val subscriptionTypeSource: String = "sign_in",
+    val rateLimitTier: String = "",
+    val accountUuid: String = "",
+    val organizationUuid: String = "",
+    val source: ClaudeOAuthSource = ClaudeOAuthSource.IMPORTED
+) {
+    val isConfigured: Boolean get() = accessToken.isNotBlank()
+
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtMs > 0L && nowMs >= expiresAtMs
+
+    fun needsRefresh(nowMs: Long = System.currentTimeMillis(), skewMs: Long = 5 * 60 * 1000L): Boolean =
+        expiresAtMs > 0L && nowMs >= (expiresAtMs - skewMs)
+
+    fun tierDisplayLabel(): String = when {
+        rateLimitTier.contains("20x", ignoreCase = true) -> "Claude Max 20x"
+        rateLimitTier.contains("5x", ignoreCase = true) -> "Claude Max 5x"
+        subscriptionType.isNotBlank() -> "Claude ${subscriptionType.replaceFirstChar { it.uppercase() }}"
+        else -> "Claude OAuth"
+    }
+
+    fun expirySummary(nowMs: Long = System.currentTimeMillis()): String {
+        if (expiresAtMs <= 0L) return "No expiry metadata"
+        val remainingMs = expiresAtMs - nowMs
+        if (remainingMs <= 0L) return "Expired (will auto-refresh)"
+        val totalMinutes = remainingMs / 60_000L
+        val days = totalMinutes / (60 * 24)
+        val hours = (totalMinutes % (60 * 24)) / 60
+        val mins = totalMinutes % 60
+        return when {
+            days > 0 -> "${days}d ${hours}h left"
+            hours > 0 -> "${hours}h ${mins}m left"
+            else -> "${mins.coerceAtLeast(1)}m left"
+        }
+    }
+
+    fun toCredentialsJsonObject(): JSONObject = JSONObject().apply {
+        put("accessToken", accessToken)
+        put("refreshToken", refreshToken)
+        if (expiresAtMs > 0L) put("expiresAt", expiresAtMs)
+        if (refreshTokenExpiresAtMs > 0L) put("refreshTokenExpiresAt", refreshTokenExpiresAtMs)
+        put("scopes", JSONArray(scopes))
+        if (subscriptionType.isNotBlank()) put("subscriptionType", subscriptionType)
+        if (subscriptionTypeSource.isNotBlank()) put("subscriptionTypeSource", subscriptionTypeSource)
+        if (rateLimitTier.isNotBlank()) put("rateLimitTier", rateLimitTier)
+        if (accountUuid.isNotBlank()) put("accountUuid", accountUuid)
+        if (organizationUuid.isNotBlank()) put("organizationUuid", organizationUuid)
+    }
+
+    fun toCredentialsFileJson(): String = JSONObject()
+        .put("claudeAiOauth", toCredentialsJsonObject())
+        .toString(2)
+
+    fun toStorageJson(): String = JSONObject()
+        .put("claudeAiOauth", toCredentialsJsonObject())
+        .put("ringHubSource", source.name)
+        .toString()
+
+    companion object {
+        fun parseFlexible(
+            raw: String,
+            fallbackSource: ClaudeOAuthSource = ClaudeOAuthSource.IMPORTED
+        ): Result<ClaudeOAuthCredentials> = runCatching {
+            val trimmed = raw.trim()
+            require(trimmed.isNotEmpty()) { "Credentials JSON is empty" }
+            val root = JSONObject(trimmed)
+            val oauthObj = root.optJSONObject("claudeAiOauth") ?: root
+            val accessToken = oauthObj.optString("accessToken", "").ifBlank {
+                oauthObj.optString("access_token", "")
+            }.trim()
+            require(accessToken.isNotBlank()) { "Missing accessToken inside claudeAiOauth JSON" }
+            val refreshToken = oauthObj.optString("refreshToken", "").ifBlank {
+                oauthObj.optString("refresh_token", "")
+            }.trim()
+            val expiresAtMs = oauthObj.optLong("expiresAt", 0L)
+            val refreshExpiresAtMs = oauthObj.optLong("refreshTokenExpiresAt", 0L)
+            val scopesArr = oauthObj.optJSONArray("scopes")
+            val scopes = if (scopesArr != null) {
+                (0 until scopesArr.length()).mapNotNull { idx ->
+                    scopesArr.optString(idx).takeIf { it.isNotBlank() }
+                }
+            } else {
+                oauthObj.optString("scope", "")
+                    .split(" ")
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+            }
+            val storedSource = root.optString("ringHubSource", "").let { s ->
+                runCatching { ClaudeOAuthSource.valueOf(s) }.getOrNull()
+            }
+            ClaudeOAuthCredentials(
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                expiresAtMs = expiresAtMs,
+                refreshTokenExpiresAtMs = refreshExpiresAtMs,
+                scopes = scopes,
+                subscriptionType = oauthObj.optString("subscriptionType", ""),
+                subscriptionTypeSource = oauthObj.optString("subscriptionTypeSource", "sign_in"),
+                rateLimitTier = oauthObj.optString("rateLimitTier", ""),
+                accountUuid = oauthObj.optString("accountUuid", ""),
+                organizationUuid = oauthObj.optString("organizationUuid", ""),
+                source = storedSource ?: fallbackSource
+            )
+        }
+    }
+}
+
+data class ClaudeOAuthStatus(
+    val credentials: ClaudeOAuthCredentials? = null,
+    val isRefreshing: Boolean = false,
+    val isSyncingPc: Boolean = false,
+    val lastError: String? = null,
+    val hasSecretsFallback: Boolean = false
 )
 
 enum class WsPtyStatus {

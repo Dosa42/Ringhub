@@ -1,9 +1,11 @@
 package com.example.data.store
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.ClaudeOAuthCredentials
 import com.example.data.model.RingConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -14,6 +16,8 @@ class RingConfigStore(private val context: Context) {
     private val keyConfigJson = stringPreferencesKey("ring_config_json")
     private val keySafTreeUri = stringPreferencesKey("saf_tree_uri")
     private val keyAnthropicApiKey = stringPreferencesKey("anthropic_api_key")
+    private val keyClaudeOAuthJson = stringPreferencesKey("claude_oauth_json")
+    private val keyClaudeOAuthCleared = booleanPreferencesKey("claude_oauth_cleared")
 
     val configFlow: Flow<RingConfig> = context.ringDataStore.data.map { prefs ->
         val raw = prefs[keyConfigJson]
@@ -30,6 +34,19 @@ class RingConfigStore(private val context: Context) {
 
     val anthropicApiKeyFlow: Flow<String> = context.ringDataStore.data.map { prefs ->
         prefs[keyAnthropicApiKey].orEmpty()
+    }
+
+    val claudeOAuthFlow: Flow<ClaudeOAuthCredentials?> = context.ringDataStore.data.map { prefs ->
+        val raw = prefs[keyClaudeOAuthJson]
+        if (raw.isNullOrBlank()) {
+            null
+        } else {
+            ClaudeOAuthCredentials.parseFlexible(raw).getOrNull()
+        }
+    }
+
+    val claudeOAuthClearedFlow: Flow<Boolean> = context.ringDataStore.data.map { prefs ->
+        prefs[keyClaudeOAuthCleared] ?: false
     }
 
     suspend fun saveConfig(config: RingConfig) {
@@ -65,6 +82,20 @@ class RingConfigStore(private val context: Context) {
             } else {
                 prefs[keyAnthropicApiKey] = trimmed
             }
+        }
+    }
+
+    suspend fun saveClaudeOAuth(creds: ClaudeOAuthCredentials) {
+        context.ringDataStore.edit { prefs ->
+            prefs[keyClaudeOAuthJson] = creds.toStorageJson()
+            prefs[keyClaudeOAuthCleared] = false
+        }
+    }
+
+    suspend fun clearClaudeOAuth(markCleared: Boolean = true) {
+        context.ringDataStore.edit { prefs ->
+            prefs.remove(keyClaudeOAuthJson)
+            prefs[keyClaudeOAuthCleared] = markCleared
         }
     }
 

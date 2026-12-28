@@ -12,7 +12,10 @@ import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.ClaudeAuthState
+import com.example.data.model.ClaudeOAuthSource
+import com.example.data.model.ClaudeOAuthStatus
 import com.example.data.model.CustomEndpoint
+import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODELS
 import com.example.data.model.FileEntry
@@ -76,6 +79,8 @@ data class AgentUiState(
     val isRunning: Boolean = false,
     val selectedBackend: AgentBackend = AgentBackend.GEMINI,
     val claudeAuth: ClaudeAuthState = ClaudeAuthState(),
+    val claudeOAuth: ClaudeOAuthStatus = ClaudeOAuthStatus(),
+    val selectedClaudeModel: String = DEFAULT_CLAUDE_API_MODEL,
     val nvidiaKeyConfigured: Boolean = false,
     val nvidiaModels: List<String> = DEFAULT_NVIDIA_MODELS,
     val selectedNvidiaModel: String = DEFAULT_NVIDIA_MODEL,
@@ -164,9 +169,29 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
     private var activeAgentJob: Job? = null
 
     init {
-        _agent.update { it.copy(nvidiaKeyConfigured = container.agentEngine.isNvidiaKeyConfigured()) }
+        _agent.update {
+            it.copy(
+                nvidiaKeyConfigured = container.agentEngine.isNvidiaKeyConfigured(),
+                claudeOAuth = it.claudeOAuth.copy(
+                    hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback()
+                )
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
             container.macroRepository.ensureDefaultPresets()
+            container.claudeOAuthManager.seedFromSecretsIfNeeded()
+        }
+        viewModelScope.launch {
+            container.configStore.claudeOAuthFlow.collectLatest { creds ->
+                _agent.update {
+                    it.copy(
+                        claudeOAuth = it.claudeOAuth.copy(
+                            credentials = creds,
+                            hasSecretsFallback = container.claudeOAuthManager.hasSecretsFallback()
+                        )
+                    )
+                }
+            }
         }
         viewModelScope.launch {
             config.collectLatest { cfg ->
@@ -175,6 +200,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                     it.copy(
                         selectedBackend = cfg.preferredAgentBackend,
                         selectedNvidiaModel = cfg.nvidiaModelId,
+                        selectedClaudeModel = cfg.claudeApiModelId,
                         nvidiaModels = mergedModels
                     )
                 }
@@ -807,6 +833,122 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun selectClaudeApiModel(modelId: String) {
+        val clean = modelId.trim().ifBlank { DEFAULT_CLAUDE_API_MODEL }
+        _agent.update { it.copy(selectedClaudeModel = clean) }
+        viewModelScope.launch {
+            container.configStore.updateConfig { it.copy(claudeApiModelId = clean) }
+        }
+    }
+
+    fun importClaudeOAuthJson(rawJson: String, source: ClaudeOAuthSource = ClaudeOAuthSource.IMPORTED) {
+        viewModelScope.launch {
+            _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(lastError = null)) }
+            container.claudeOAuthManager.importFromJson(rawJson, source).fold(
+                onSuccess = { creds ->
+                    postToast("Imported ${creds.tierDisplayLabel()} (${creds.expirySummary()})")
+                },
+                onFailure = { e ->
+                    val msg = e.message ?: "Invalid Claude credentials JSON"
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(lastError = msg)) }
+                    postToast(msg)
+                }
+            )
+        }
+    }
+
+    fun reloadClaudeOAuthFromSecrets() {
+        viewModelScope.launch {
+            _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(lastError = null)) }
+            container.claudeOAuthManager.reloadFromSecrets().fold(
+                onSuccess = { creds ->
+                    postToast("Loaded ${creds.tierDisplayLabel()} from AI Studio Secrets")
+                },
+                onFailure = { e ->
+                    val msg = e.message ?: "Secrets load failed"
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(lastError = msg)) }
+                    postToast(msg)
+                }
+            )
+        }
+    }
+
+    fun refreshClaudeOAuthToken() {
+        viewModelScope.launch {
+            _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isRefreshing = true, lastError = null)) }
+            container.claudeOAuthManager.ensureFreshCredentials(forceRefresh = true).fold(
+                onSuccess = { creds ->
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isRefreshing = false, lastError = null)) }
+                    postToast("Claude OAuth refreshed (${creds.expirySummary()})")
+                },
+                onFailure = { e ->
+                    val msg = e.message ?: "Token refresh failed"
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isRefreshing = false, lastError = msg)) }
+                    postToast(msg)
+                }
+            )
+        }
+    }
+
+    fun syncClaudeOAuthToPc() {
+        viewModelScope.launch {
+            _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isSyncingPc = true, lastError = null)) }
+            val ctx = RingContextSnapshot(
+                config = config.value,
+                pcRoute = _dashboard.value.pcRoute,
+                a8Route = _dashboard.value.a8Route,
+                pcHealth = _dashboard.value.pcHealth,
+                a8Health = _dashboard.value.a8Health,
+                macros = macros.value
+            )
+            container.claudeOAuthManager.pushToPc(ctx).fold(
+                onSuccess = { msg ->
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isSyncingPc = false, lastError = null)) }
+                    postToast(msg)
+                    refreshClaudeAuth()
+                },
+                onFailure = { e ->
+                    val msg = e.message ?: "Failed to sync OAuth to omarchy"
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isSyncingPc = false, lastError = msg)) }
+                    postToast(msg)
+                }
+            )
+        }
+    }
+
+    fun pullClaudeOAuthFromPc() {
+        viewModelScope.launch {
+            _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isSyncingPc = true, lastError = null)) }
+            val ctx = RingContextSnapshot(
+                config = config.value,
+                pcRoute = _dashboard.value.pcRoute,
+                a8Route = _dashboard.value.a8Route,
+                pcHealth = _dashboard.value.pcHealth,
+                a8Health = _dashboard.value.a8Health,
+                macros = macros.value
+            )
+            container.claudeOAuthManager.pullFromPc(ctx).fold(
+                onSuccess = { creds ->
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isSyncingPc = false, lastError = null)) }
+                    postToast("Pulled ${creds.tierDisplayLabel()} from omarchy")
+                },
+                onFailure = { e ->
+                    val msg = e.message ?: "Failed to pull credentials from omarchy"
+                    _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(isSyncingPc = false, lastError = msg)) }
+                    postToast(msg)
+                }
+            )
+        }
+    }
+
+    fun clearClaudeOAuthSession() {
+        viewModelScope.launch {
+            container.claudeOAuthManager.clearSession()
+            _agent.update { it.copy(claudeOAuth = it.claudeOAuth.copy(lastError = null)) }
+            postToast("Cleared stored Claude OAuth session")
+        }
+    }
+
     fun refreshClaudeAuth() {
         viewModelScope.launch {
             _agent.update { it.copy(claudeAuth = it.claudeAuth.copy(checking = true)) }
@@ -868,6 +1010,7 @@ class RingHubViewModel(private val container: AppContainer) : ViewModel() {
                     ctx = ctx,
                     anthropicApiKey = anthropicApiKey.value,
                     nvidiaModelId = _agent.value.selectedNvidiaModel,
+                    claudeApiModelId = _agent.value.selectedClaudeModel,
                     onStepUpdate = { steps ->
                         updateAgentMessage(assistantMsgId) { msg ->
                             msg.copy(steps = steps)

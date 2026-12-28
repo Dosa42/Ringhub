@@ -12,6 +12,7 @@ import com.example.data.model.AgentBackend
 import com.example.data.model.AgentMessage
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.ClaudeAuthState
+import com.example.data.model.DEFAULT_CLAUDE_API_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODEL
 import com.example.data.model.DEFAULT_NVIDIA_MODELS
 import com.example.data.model.MacroEntity
@@ -78,7 +79,8 @@ data class RingContextSnapshot(
 
 class RingAgentEngine(
     private val repository: RingRepository,
-    private val transferManager: FileTransferManager
+    private val transferManager: FileTransferManager,
+    private val claudeOAuthManager: ClaudeOAuthManager
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -297,6 +299,7 @@ class RingAgentEngine(
         ctx: RingContextSnapshot,
         anthropicApiKey: String,
         nvidiaModelId: String = DEFAULT_NVIDIA_MODEL,
+        claudeApiModelId: String = DEFAULT_CLAUDE_API_MODEL,
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
         onTextDelta: (String) -> Unit
     ): Pair<String, String> {
@@ -304,7 +307,7 @@ class RingAgentEngine(
             AgentBackend.GEMINI -> runGeminiLoop(userPrompt, history, ctx, onStepUpdate, onTextDelta)
             AgentBackend.NVIDIA -> runNvidiaLoop(userPrompt, history, ctx, nvidiaModelId, onStepUpdate, onTextDelta)
             AgentBackend.CLAUDE_CODE -> runClaudeCodeCli(userPrompt, ctx, onStepUpdate, onTextDelta)
-            AgentBackend.CLAUDE_API -> runClaudeApiLoop(userPrompt, history, ctx, anthropicApiKey, onStepUpdate, onTextDelta)
+            AgentBackend.CLAUDE_API -> runClaudeApiLoop(userPrompt, history, ctx, anthropicApiKey, claudeApiModelId, onStepUpdate, onTextDelta)
         }
     }
 
@@ -482,8 +485,8 @@ class RingAgentEngine(
             claude -p ${FileTransferManager.shellQuote(userPrompt)} --output-format stream-json --verbose --dangerously-skip-permissions 2>&1
         """.trimIndent()
 
-        val shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
-        val raw = shellOut.output
+        var shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
+        var raw = shellOut.output
 
         if (raw.contains("__CLAUDE_MISSING__")) {
             steps[0] = runningStep.copy(
@@ -497,9 +500,23 @@ class RingAgentEngine(
             throw IllegalStateException("Claude Code CLI (`claude`) is not installed or not in PATH on omarchy.")
         }
 
+        val needsCliLogin = raw.contains("not logged in", ignoreCase = true) ||
+            raw.contains("please run claude login", ignoreCase = true) ||
+            (raw.contains("authentication", ignoreCase = true) && !shellOut.success)
+
+        if (needsCliLogin) {
+            val syncedRetry = claudeOAuthManager.seedFromSecretsIfNeeded()?.let {
+                claudeOAuthManager.pushToPc(ctx).isSuccess
+            } ?: false
+            if (syncedRetry) {
+                shellOut = repository.runPcShell(ctx.config, ctx.pcRoute, ctx.a8Route, cmd)
+                raw = shellOut.output
+            }
+        }
+
         if (raw.contains("not logged in", ignoreCase = true) ||
             raw.contains("please run claude login", ignoreCase = true) ||
-            raw.contains("authentication", ignoreCase = true) && !shellOut.success
+            (raw.contains("authentication", ignoreCase = true) && !shellOut.success)
         ) {
             steps[0] = runningStep.copy(
                 routeUsed = shellOut.routeUsed,
@@ -509,7 +526,7 @@ class RingAgentEngine(
                 isRunning = false
             )
             onStepUpdate(steps.toList())
-            throw IllegalStateException("Claude Code requires sign-in on omarchy. Tap 'Sign In via PTY' above to run `claude auth login`.")
+            throw IllegalStateException("Claude Code requires sign-in on omarchy. Tap 'Sync OAuth to PC' or 'Sign In via PTY' above.")
         }
 
         // Parse NDJSON stream-json events from Claude Code
@@ -617,12 +634,31 @@ class RingAgentEngine(
         history: List<AgentMessage>,
         ctx: RingContextSnapshot,
         apiKey: String,
+        claudeApiModelId: String,
         onStepUpdate: (List<AgentTraceStep>) -> Unit,
         onTextDelta: (String) -> Unit
     ): Pair<String, String> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
-            throw IllegalStateException("No Anthropic API key configured. Add it in Routes & Settings or switch to Gemini / Claude Code.")
+        val oauthResult = if (claudeOAuthManager.seedFromSecretsIfNeeded() != null) {
+            claudeOAuthManager.ensureFreshCredentials(forceRefresh = false)
+        } else {
+            null
         }
+        val manualCleanKey = apiKey.trim()
+        val manualIsOAuth = manualCleanKey.startsWith("sk-ant-oat")
+
+        var activeOAuthToken: String? = oauthResult?.getOrNull()?.accessToken
+            ?: if (manualIsOAuth) manualCleanKey else null
+        val oauthError = oauthResult?.exceptionOrNull()
+
+        if (activeOAuthToken.isNullOrBlank() && manualCleanKey.isBlank()) {
+            val detail = oauthError?.message?.let { " ($it)" }.orEmpty()
+            throw IllegalStateException(
+                "No Claude OAuth session or Anthropic API key configured$detail. Import .credentials.json or add an API key in Routes & Settings."
+            )
+        }
+
+        val usingOAuth = !activeOAuthToken.isNullOrBlank()
+        val oauthTierLabel = oauthResult?.getOrNull()?.tierDisplayLabel() ?: "Claude OAuth"
 
         val steps = mutableListOf<AgentTraceStep>()
         val messagesArr = JSONArray()
@@ -644,7 +680,7 @@ class RingAgentEngine(
         val toolsArr = buildAnthropicToolsSchema()
         val systemPrompt = buildSystemPrompt(ctx)
         var finalReply = ""
-        val modelId = "claude-sonnet-4-20250514"
+        val modelId = claudeApiModelId.trim().ifBlank { DEFAULT_CLAUDE_API_MODEL }
 
         for (stepIdx in 0 until MAX_AGENT_STEPS) {
             currentCoroutineContext().ensureActive()
@@ -652,25 +688,71 @@ class RingAgentEngine(
             val bodyJson = JSONObject()
                 .put("model", modelId)
                 .put("max_tokens", 4096)
-                .put("system", systemPrompt)
                 .put("tools", toolsArr)
                 .put("messages", messagesArr)
 
-            val req = Request.Builder()
-                .url("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", apiKey)
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json")
-                .post(bodyJson.toString().toRequestBody(jsonMediaType))
-                .build()
-
-            val respJson = HttpClients.commandClient.newCall(req).execute().use { resp ->
-                val str = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Claude API HTTP ${resp.code}: ${str.take(400)}")
-                }
-                JSONObject(str)
+            if (usingOAuth) {
+                bodyJson.put(
+                    "system",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("type", "text")
+                                .put("text", "You are Claude Code, Anthropic's official CLI for Claude.")
+                        )
+                        .put(
+                            JSONObject()
+                                .put("type", "text")
+                                .put("text", systemPrompt)
+                        )
+                )
+            } else {
+                bodyJson.put("system", systemPrompt)
             }
+
+            fun buildMessagesRequest(bearerToken: String?): Request {
+                val builder = Request.Builder()
+                    .url("https://api.anthropic.com/v1/messages")
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json")
+                if (!bearerToken.isNullOrBlank()) {
+                    builder
+                        .header("Authorization", "Bearer $bearerToken")
+                        .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
+                        .header("user-agent", "claude-cli/2.1.2")
+                } else {
+                    builder.header("x-api-key", manualCleanKey)
+                }
+                return builder
+                    .post(bodyJson.toString().toRequestBody(jsonMediaType))
+                    .build()
+            }
+
+            var (httpCode, respStr) = HttpClients.commandClient.newCall(
+                buildMessagesRequest(if (usingOAuth) activeOAuthToken else null)
+            ).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
+            }
+
+            if (httpCode == 401 && usingOAuth && !manualIsOAuth) {
+                val refreshed = claudeOAuthManager.ensureFreshCredentials(forceRefresh = true)
+                val newAccess = refreshed.getOrNull()?.accessToken
+                if (!newAccess.isNullOrBlank()) {
+                    activeOAuthToken = newAccess
+                    val retryResult = HttpClients.commandClient.newCall(
+                        buildMessagesRequest(activeOAuthToken)
+                    ).execute().use { resp ->
+                        resp.code to resp.body?.string().orEmpty()
+                    }
+                    httpCode = retryResult.first
+                    respStr = retryResult.second
+                }
+            }
+
+            if (httpCode !in 200..299) {
+                throw IllegalStateException("Claude API HTTP $httpCode: ${respStr.take(400)}")
+            }
+            val respJson = JSONObject(respStr)
 
             val contentArr = respJson.optJSONArray("content") ?: JSONArray()
             messagesArr.put(
@@ -750,7 +832,7 @@ class RingAgentEngine(
             finalReply = "Completed ${steps.size} tool step(s)."
             onTextDelta(finalReply)
         }
-        finalReply to modelId
+        finalReply to "$modelId • ${if (usingOAuth) oauthTierLabel else "API Key"}"
     }
 
     private suspend fun runNvidiaLoop(

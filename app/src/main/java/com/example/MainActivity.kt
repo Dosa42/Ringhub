@@ -219,10 +219,15 @@ class MainActivity : ComponentActivity() {
                                 wsPtyOutput = wsPtyOutput,
                                 wsPtyError = wsPtyError,
                                 wsPtyActiveEndpoint = wsPtyActiveEndpoint,
+                                anthropicKeyConfigured = anthropicApiKey.isNotBlank(),
                                 onSelectMode = viewModel::setConsoleMode,
                                 onSelectAgentBackend = viewModel::selectAgentBackend,
                                 onSelectNvidiaModel = viewModel::selectNvidiaModel,
                                 onRefreshNvidiaModels = viewModel::refreshNvidiaModels,
+                                onSelectClaudeModel = viewModel::selectClaudeApiModel,
+                                onRefreshClaudeOAuth = viewModel::refreshClaudeOAuthToken,
+                                onSyncClaudeOAuthToPc = viewModel::syncClaudeOAuthToPc,
+                                onOpenRoutesSettings = { navigateToTab(RingTab.ROUTES) },
                                 onRefreshClaudeAuth = viewModel::refreshClaudeAuth,
                                 onLaunchClaudeSignIn = {
                                     viewModel.launchCommandInWebPty("claude auth login\n")
@@ -251,11 +256,19 @@ class MainActivity : ComponentActivity() {
                             RingTab.ROUTES -> RoutesSettingsScreen(
                                 config = config,
                                 anthropicApiKey = anthropicApiKey,
+                                claudeOAuth = agent.claudeOAuth,
                                 nvidiaKeyConfigured = agent.nvidiaKeyConfigured,
                                 nvidiaModels = agent.nvidiaModels,
                                 loadingNvidiaModels = agent.loadingNvidiaModels,
                                 onUpdateConfig = viewModel::updateConfig,
                                 onSaveAnthropicApiKey = viewModel::saveAnthropicApiKey,
+                                onSelectClaudeModel = viewModel::selectClaudeApiModel,
+                                onImportClaudeOAuthJson = viewModel::importClaudeOAuthJson,
+                                onReloadClaudeOAuthFromSecrets = viewModel::reloadClaudeOAuthFromSecrets,
+                                onRefreshClaudeOAuthToken = viewModel::refreshClaudeOAuthToken,
+                                onSyncClaudeOAuthToPc = viewModel::syncClaudeOAuthToPc,
+                                onPullClaudeOAuthFromPc = viewModel::pullClaudeOAuthFromPc,
+                                onClearClaudeOAuthSession = viewModel::clearClaudeOAuthSession,
                                 onSelectNvidiaModel = viewModel::selectNvidiaModel,
                                 onRefreshNvidiaModels = viewModel::refreshNvidiaModels,
                                 onMoveRoutePriority = viewModel::moveRoutePriority,
@@ -274,6 +287,7 @@ class MainActivity : ComponentActivity() {
                 if (agent.askSheetVisible) {
                     AskRingBottomSheet(
                         state = agent,
+                        anthropicKeyConfigured = anthropicApiKey.isNotBlank(),
                         onDismiss = viewModel::dismissAskRingSheet,
                         onOpenFullConsole = {
                             viewModel.dismissAskRingSheet()
@@ -283,6 +297,13 @@ class MainActivity : ComponentActivity() {
                         onSelectBackend = viewModel::selectAgentBackend,
                         onSelectNvidiaModel = viewModel::selectNvidiaModel,
                         onRefreshNvidiaModels = viewModel::refreshNvidiaModels,
+                        onSelectClaudeModel = viewModel::selectClaudeApiModel,
+                        onRefreshClaudeOAuth = viewModel::refreshClaudeOAuthToken,
+                        onSyncClaudeOAuthToPc = viewModel::syncClaudeOAuthToPc,
+                        onOpenRoutesSettings = {
+                            viewModel.dismissAskRingSheet()
+                            navigateToTab(RingTab.ROUTES)
+                        },
                         onRefreshClaudeAuth = viewModel::refreshClaudeAuth,
                         onLaunchClaudeSignIn = {
                             viewModel.dismissAskRingSheet()

@@ -1,5 +1,7 @@
 package com.example.ui.routes
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -21,14 +23,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,22 +52,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AgentBackend
+import com.example.data.model.ClaudeOAuthStatus
+import com.example.data.model.DEFAULT_CLAUDE_API_MODELS
 import com.example.data.model.NodeId
 import com.example.data.model.RingConfig
 import com.example.data.model.ServerKind
 import com.example.data.model.TransportRoute
 import com.example.ui.components.RingPanel
+import com.example.ui.components.StatusDot
 import com.example.ui.components.routeColor
 import com.example.ui.theme.AmberPivot
 import com.example.ui.theme.CrimsonOffline
@@ -66,16 +81,27 @@ import com.example.ui.theme.CyanLink
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.MonoFont
 import com.example.ui.theme.VioletMcp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun RoutesSettingsScreen(
     config: RingConfig,
     anthropicApiKey: String,
+    claudeOAuth: ClaudeOAuthStatus,
     nvidiaKeyConfigured: Boolean,
     nvidiaModels: List<String>,
     loadingNvidiaModels: Boolean,
     onUpdateConfig: ((RingConfig) -> RingConfig) -> Unit,
     onSaveAnthropicApiKey: (String) -> Unit,
+    onSelectClaudeModel: (String) -> Unit,
+    onImportClaudeOAuthJson: (String) -> Unit,
+    onReloadClaudeOAuthFromSecrets: () -> Unit,
+    onRefreshClaudeOAuthToken: () -> Unit,
+    onSyncClaudeOAuthToPc: () -> Unit,
+    onPullClaudeOAuthFromPc: () -> Unit,
+    onClearClaudeOAuthSession: () -> Unit,
     onSelectNvidiaModel: (String) -> Unit,
     onRefreshNvidiaModels: () -> Unit,
     onMoveRoutePriority: (NodeId, String, Int) -> Unit,
@@ -88,10 +114,30 @@ fun RoutesSettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showExportDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+    var showClaudeOAuthPasteDialog by remember { mutableStateOf(false) }
     var showAddEndpointDialog by remember { mutableStateOf(false) }
     var exportedJsonText by remember { mutableStateOf("") }
+
+    val claudeCredsPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val rawText = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }.getOrNull()
+                }
+                if (!rawText.isNullOrBlank()) {
+                    onImportClaudeOAuthJson(rawText)
+                }
+            }
+        }
+    }
 
     var s23Ip by remember(config.s23TailscaleIp) { mutableStateOf(config.s23TailscaleIp) }
     var s23AdbPort by remember(config.s23AdbPort) { mutableStateOf(config.s23AdbPort.toString()) }
@@ -196,6 +242,193 @@ fun RoutesSettingsScreen(
                         )
                     }
                 }
+                // Claude Max OAuth Session Card
+                val oauthCreds = claudeOAuth.credentials
+                val oauthAccent = when {
+                    claudeOAuth.lastError != null -> CrimsonOffline
+                    oauthCreds != null && !oauthCreds.isExpired() -> EmeraldOnline
+                    oauthCreds != null -> AmberPivot
+                    else -> AmberPivot
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = oauthAccent.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, oauthAccent.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                StatusDot(oauthAccent, size = 8.dp)
+                                Column {
+                                    Text(
+                                        text = if (oauthCreds != null) "${oauthCreds.tierDisplayLabel()} Session" else "Claude OAuth Session",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = oauthAccent
+                                    )
+                                    Text(
+                                        text = if (oauthCreds != null) {
+                                            "${oauthCreds.expirySummary()} • ${oauthCreds.source.label}"
+                                        } else {
+                                            "Import ~/.claude/.credentials.json to use Claude without an API key"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (oauthCreds != null && oauthCreds.scopes.isNotEmpty()) {
+                                        Text(
+                                            text = "Scopes: ${oauthCreds.scopes.joinToString(", ")}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                                            color = CyanLink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (!claudeOAuth.lastError.isNullOrBlank()) {
+                                        Text(
+                                            text = claudeOAuth.lastError,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CrimsonOffline,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            if (oauthCreds != null) {
+                                IconButton(
+                                    onClick = onClearClaudeOAuthSession,
+                                    modifier = Modifier.testTag("settings_clear_claude_oauth_button")
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Delete,
+                                        contentDescription = "Clear Claude OAuth session",
+                                        tint = CrimsonOffline,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { claudeCredsPicker.launch(arrayOf("application/json", "*/*")) },
+                                modifier = Modifier.weight(1f).testTag("settings_import_claude_file_button")
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Import File", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { showClaudeOAuthPasteDialog = true },
+                                modifier = Modifier.weight(1f).testTag("settings_paste_claude_json_button")
+                            ) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Paste JSON", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (oauthCreds != null) {
+                                OutlinedButton(
+                                    onClick = onRefreshClaudeOAuthToken,
+                                    enabled = !claudeOAuth.isRefreshing,
+                                    modifier = Modifier.testTag("settings_refresh_claude_oauth_button")
+                                ) {
+                                    if (claudeOAuth.isRefreshing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Refresh Token", style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = onSyncClaudeOAuthToPc,
+                                    enabled = !claudeOAuth.isSyncingPc,
+                                    modifier = Modifier.testTag("settings_push_claude_pc_button")
+                                ) {
+                                    if (claudeOAuth.isSyncingPc) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Sync → PC", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onPullClaudeOAuthFromPc,
+                                enabled = !claudeOAuth.isSyncingPc,
+                                modifier = Modifier.testTag("settings_pull_claude_pc_button")
+                            ) {
+                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pull ← PC", style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (claudeOAuth.hasSecretsFallback) {
+                                OutlinedButton(
+                                    onClick = onReloadClaudeOAuthFromSecrets,
+                                    modifier = Modifier.testTag("settings_secrets_claude_oauth_button")
+                                ) {
+                                    Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Load Secrets", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+
+                        Text(
+                            "Claude API Model (${config.claudeApiModelId})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            DEFAULT_CLAUDE_API_MODELS.forEach { modelId ->
+                                FilterChip(
+                                    selected = config.claudeApiModelId == modelId,
+                                    onClick = { onSelectClaudeModel(modelId) },
+                                    label = {
+                                        Text(
+                                            modelId,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("settings_claude_model_${modelId}")
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = claudeWorkDir,
                     onValueChange = { claudeWorkDir = it },
@@ -529,6 +762,39 @@ fun RoutesSettingsScreen(
                 }) { Text("Import") }
             },
             dismissButton = { TextButton(onClick = { showImportDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showClaudeOAuthPasteDialog) {
+        var oauthDraft by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showClaudeOAuthPasteDialog = false },
+            title = { Text("Paste Claude .credentials.json") },
+            text = {
+                OutlinedTextField(
+                    value = oauthDraft,
+                    onValueChange = { oauthDraft = it },
+                    placeholder = { Text("{\"claudeAiOauth\": {\"accessToken\": ...}}") },
+                    textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFont),
+                    minLines = 6,
+                    maxLines = 12,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("paste_claude_oauth_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (oauthDraft.isNotBlank()) {
+                            onImportClaudeOAuthJson(oauthDraft)
+                            showClaudeOAuthPasteDialog = false
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_paste_claude_oauth_button")
+                ) { Text("Import OAuth") }
+            },
+            dismissButton = { TextButton(onClick = { showClaudeOAuthPasteDialog = false }) { Text("Cancel") } }
         )
     }
 

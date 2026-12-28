@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import com.example.data.ai.ClaudeOAuthManager
 import com.example.data.ai.RingAgentEngine
 import com.example.data.mcp.McpClient
 import com.example.data.mcp.RingRepository
@@ -21,7 +22,8 @@ class AppContainer(app: Application) {
     val mcpClient = McpClient()
     val ringRepository = RingRepository(mcpClient, transportRouter)
     val transferManager = FileTransferManager(app, ringRepository)
-    val agentEngine = RingAgentEngine(ringRepository, transferManager)
+    val claudeOAuthManager = ClaudeOAuthManager(configStore, ringRepository)
+    val agentEngine = RingAgentEngine(ringRepository, transferManager, claudeOAuthManager)
     val wsPtyClient = WsPtyClient()
 }
 
